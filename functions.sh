@@ -775,7 +775,15 @@ execute_command_or_shell() {
     # Shell Mode: Output environment variables in ssh-agent format
     # Disable cleanup trap so background processes keep running
     trap - EXIT INT TERM
-    echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK; export SSH_AUTH_SOCK;"
+    # Select socket based on --key option (default: the socket set up above)
+    local env_sock="$SSH_AUTH_SOCK"
+    case "$KEY" in
+      mux)    env_sock="$MUX_SSH_AUTH_SOCK" ;;
+      local)  env_sock="$ORG_SSH_AUTH_SOCK" ;;
+      remote) env_sock="$SCA_SSH_AUTH_SOCK" ;;
+    esac
+    # The output is eval'd: the local agent path may contain spaces
+    printf 'SSH_AUTH_SOCK=%q; export SSH_AUTH_SOCK;\n' "$env_sock"
     # Output PID if available (prefer MUX_PID, fallback to SSH_PID)
     AGENT_PID="${MUX_PID:-${SSH_PID:-}}"
     if [ -n "$AGENT_PID" ]; then
@@ -793,8 +801,10 @@ execute_command_or_shell() {
       SSH_SOCKET="$MUX_SSH_AUTH_SOCK"
     elif [ "$KEY" == "local" ]; then
       SSH_SOCKET="$ORG_SSH_AUTH_SOCK"
+    elif [ "$KEY" == "remote" ]; then
+      SSH_SOCKET="$SCA_SSH_AUTH_SOCK"
     else
-      # Default to mux (KEY=remote or empty)
+      # Default to mux (KEY empty)
       SSH_SOCKET="$MUX_SSH_AUTH_SOCK"
     fi
     # Verify socket exists and is working
@@ -1576,7 +1586,7 @@ parse_arguments() {
   case "$1" in
     -h|--help)
       print_help
-      exit 1
+      exit 0
       ;;
     -v|--version)
       echo "SCA - SSH Central Agent (Shell version)" >&2
@@ -1644,7 +1654,7 @@ parse_arguments() {
       ;;
     --list)
       do_cmd "list"
-      exit 1
+      exit $?
       ;;
     --find|--add)
       CMD_NAME="${1#--}"
@@ -1653,7 +1663,7 @@ parse_arguments() {
         exit 1
       fi
       do_cmd "$CMD_NAME" "$2"
-      exit 1
+      exit $?
       ;;
     --shell)
       SUBSHELL_MODE=1
@@ -1685,7 +1695,7 @@ parse_arguments() {
         case "${OPTARG:0:1}" in
           h)
             print_help
-            exit 1
+            exit 0
             ;;
           v)
             echo "SCA - SSH Central Agent (Shell version)" >&2
@@ -1746,6 +1756,13 @@ parse_arguments() {
       ;;
     *)
       # Non-option argument - treat as SSH arguments (alias: "sca host" = "sca --ssh host")
+      # ssh has no long options: "sca host --key=local" would fail with "unknown option -- -"
+      case "${2:-}" in
+        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
+          log_error "Option $2 must come before the host (everything after the host is passed to ssh)"
+          exit 1
+          ;;
+      esac
       SSH_ARGS="$*"
       SSH_MODE=1
       break
@@ -1814,6 +1831,8 @@ ${B}${G}SCA - SSH Central Agent${R} - Cross-platform SSH agent multiplexing syst
 ${B}Usage:${R}  $S [OPTIONS] [user@]hostname [ssh-args ...]
         $S -s [OPTIONS]
 
+        Options go before the hostname; everything after it is passed to ssh.
+
 ${B}Options:${R}
   ${C}-h${R}, ${C}--help${R}              Show this help message and exit
   ${C}-v${R}, ${C}--version${R}           Show version information and exit
@@ -1825,8 +1844,8 @@ ${B}Options:${R}
   ${C}--key${R} ${Y}{local,remote,mux}${R}
                           Specify which key to use
                             ${Y}local${R}:  Use local SSH agent only
-                            ${Y}remote${R}: Use remote SSH agent only (default)
-                            ${Y}mux${R}:    Use multiplexed agent (local + remote)
+                            ${Y}remote${R}: Use remote SSH agent only
+                            ${Y}mux${R}:    Use multiplexed agent (local + remote, default)
   ${C}--mux${R} ${Y}{python,rust}${R}
                           Choose multiplexer type (default: python)
                             ${Y}python${R}: Use Python multiplexer (sshagentmux.py)
@@ -1842,14 +1861,14 @@ ${B}Options:${R}
 ${B}Examples:${R}
   ${CM}# Direct SSH connection (default)${R}
 HELPEOF
-  ex $((N+1+9))        "$S ${Y}user@host${R}"                                    "Connect using remote agent"      >&2
+  ex $((N+1+9))        "$S ${Y}user@host${R}"                                    "Connect using multiplexed agent" >&2
+  ex $((N+1+9+6))      "$S ${Y}user@host ls -l${R}"                              "Run a command on the host"       >&2
   ex $((N+12+1+9))     "$S ${C}--key=local${R} ${Y}user@host${R}"                "Connect using local agent"       >&2
-  ex $((N+10+1+9))     "$S ${C}--key=mux${R} ${Y}user@host${R}"                  "Connect using multiplexed agent" >&2
+  ex $((N+13+1+9))     "$S ${C}--key=remote${R} ${Y}user@host${R}"               "Connect using remote agent"      >&2
   ex $((N+13+1+19))    "$S ${C}--key=remote${R} ${C}--${R} ${Y}-p9922 root@host${R}" "SSH options after --"         >&2
   echo >&2
   echo "  ${CM}# Subshell mode${R}" >&2
   ex $((N+3))          "$S ${C}-s${R}"                                            "Open subshell with MUX agent env"  >&2
-  ex $((N+8+1+11))     "$S ${C}--shell${R} ${C}--key=local${R}"                   "Subshell with local agent only"    >&2
   echo >&2
   echo "  ${CM}# Environment & management${R}" >&2
   ex $((6+N+16))       "eval \`$S ${C}-e${R} ${C}--key=local${R}\`"               "Set SSH_AUTH_SOCK in current shell" >&2

@@ -1,19 +1,17 @@
 """
 Main entry point for SCA - SSH Central Agent.
 """
+import multiprocessing
 import os
 import resource
+import shlex
 import signal
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any
 
-try:
-    from . import cli
-except ImportError:
-    cli = None
+from . import cli
 from .agent import (
     find_identity_file, setup_temp_agent, cleanup_temp_agent,
     get_key_fingerprint, check_key_in_agent
@@ -23,9 +21,9 @@ from .connection import (
     check_existing_connections, validate_local_agent
 )
 from .multiplexer import setup_python_multiplexer
-from .socket_utils import verify_socket_working, resolve_socket_path
-from .process import kill_if_exists
-from .config import patch_jump_aliases
+from .socket_utils import verify_socket_working, resolve_socket_path, list_agent_keys
+from .process import kill_if_exists, find_socket_owner_pid
+from .config import patch_jump_aliases, read_patched_level
 from .logging_utils import (
     log_info, log_error, log_success, log_warn, log_debug,
     color_value, color_reset
@@ -47,6 +45,40 @@ temp_agent_sock: Optional[str] = None
 # Track which processes were started by this instance (for cleanup)
 _started_ssh_pid: Optional[int] = None
 _started_mux_pid: Optional[int] = None
+
+
+def _is_own_socket(sock: str, sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> bool:
+    """Check if a socket path is one of SCA's own sockets (remote agent or mux)."""
+    own = {str(expand_path(sca_ssh_auth_sock)), str(expand_path(mux_ssh_auth_sock))}
+    return str(expand_path(sock)) in own
+
+
+def _local_agent_socket(sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> str:
+    """Return the socket of the user's own agent ("" if there is none).
+
+    Inside a SCA subshell SSH_AUTH_SOCK points at the mux; the shell
+    integration keeps the original agent in LOCAL_SSH_AUTH_SOCK.
+    """
+    sock = os.environ.get("ORG_SSH_AUTH_SOCK", os.environ.get("SSH_AUTH_SOCK", ""))
+    if sock and _is_own_socket(sock, sca_ssh_auth_sock, mux_ssh_auth_sock):
+        local = os.environ.get("LOCAL_SSH_AUTH_SOCK", "")
+        if local and not _is_own_socket(local, sca_ssh_auth_sock, mux_ssh_auth_sock):
+            return local
+    return sock
+
+
+def _log_agent_keys(agent_socket: str) -> None:
+    """Log the keys of an agent socket."""
+    for line in (list_agent_keys(agent_socket) or "").splitlines():
+        log_info(f"{color_value()}{line}{color_reset()}")
+
+
+def _sleep_unless_exiting(seconds: int) -> None:
+    """Sleep in short steps, so a Ctrl-C ends the wait loop without delay."""
+    for _ in range(seconds):
+        if sca_exiting:
+            return
+        time.sleep(1)
 
 
 def _select_socket_for_key(
@@ -126,30 +158,17 @@ def _list_keys_in_agent(agent_socket: str, key_mode: str) -> None:
         key_mode: Key selection mode (for display purposes)
     """
     log_info(f"Available keys in selected agent ({key_mode if key_mode else 'default'}) at {agent_socket}:")
-    try:
-        clean_env = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}
-        clean_env["SSH_AUTH_SOCK"] = agent_socket
-        result = subprocess.run(
-            ["ssh-add", "-l"],
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            from .logging_utils import Colors, _colorize, _should_use_colors
-            for line in result.stdout.splitlines():
-                if _should_use_colors():
-                    colored_line = _colorize(line, Colors.CYAN)
-                    print(f"  {colored_line}", file=sys.stderr, flush=True)
-                else:
-                    log_info(f"  {line}")
-        else:
-            log_warn("  No keys found in selected agent")
-            if result.stderr:
-                log_debug(f"  ssh-add error: {result.stderr}")
-    except Exception as e:
-        log_debug(f"Error listing keys: {e}")
+    keys = list_agent_keys(agent_socket)
+    if keys and keys.strip():
+        from .logging_utils import Colors, _colorize, _should_use_colors
+        for line in keys.splitlines():
+            if _should_use_colors():
+                colored_line = _colorize(line, Colors.CYAN)
+                print(f"  {colored_line}", file=sys.stderr, flush=True)
+            else:
+                log_info(f"  {line}")
+    else:
+        log_warn("  No keys found in selected agent")
 
 
 def _build_ssh_command(
@@ -182,7 +201,6 @@ def _build_ssh_command(
         ssh_cmd.append("-v")
 
     if ssh_args:
-        import shlex
         ssh_cmd.extend(shlex.split(ssh_args))
 
     return ssh_cmd
@@ -244,7 +262,7 @@ def _execute_ssh_connection(
         log_error(f"Socket is not working: {expanded_socket}")
         sys.exit(1)
 
-    log_info(f"Connecting via SSH config (SSH_AUTH_SOCK={expanded_socket}): ssh {' '.join(ssh_cmd[3:])}")
+    log_info(f"Connecting via SSH config (SSH_AUTH_SOCK={expanded_socket}): ssh {shlex.join(ssh_cmd[3:])}")
 
     env = os.environ.copy()
     env["SSH_AUTH_SOCK"] = expanded_socket
@@ -260,18 +278,13 @@ def _execute_ssh_connection(
         maxfd = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
         if maxfd == resource.RLIM_INFINITY:
             maxfd = 1024
-        for fd in range(3, maxfd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        os.closerange(3, maxfd)
     except Exception:
         pass
 
-    # Execute SSH
+    # Execute SSH (replaces this process; only a failed exec returns)
     try:
         os.execvpe(ssh_cmd[0], ssh_cmd, env)
-        exit_code = 1
     except FileNotFoundError:
         log_error(f"SSH command not found: {ssh_cmd[0]}")
         exit_code = 1
@@ -329,11 +342,23 @@ def execute_command_or_shell(
 
     if shell_mode:
         # Shell Mode: Output environment variables in ssh-agent format
-        print(f"SSH_AUTH_SOCK={ssh_auth_sock}; export SSH_AUTH_SOCK;")
+        env_sock = ssh_auth_sock
+        if os.environ.get("KEY"):
+            env_sock = _select_socket_for_key(
+                key, str(expand_path(mux_ssh_auth_sock)), str(expand_path(ssh_auth_sock)), org_ssh_auth_sock
+            )
+        # The output is eval'd: the local agent path may contain spaces
+        print(f"SSH_AUTH_SOCK={shlex.quote(str(expand_path(env_sock)))}; export SSH_AUTH_SOCK;")
         agent_pid = mux_pid or ssh_pid
         if agent_pid:
             print(f"SSH_AGENT_PID={agent_pid}; export SSH_AGENT_PID;")
             print(f"echo Agent pid {agent_pid};")
+        if _started_mux_pid:
+            # A normal exit makes multiprocessing terminate the multiplexer this
+            # run started; the shell that eval's the output still needs it
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
         sys.exit(0)
 
     elif ssh_mode:
@@ -404,12 +429,15 @@ def execute_command_or_shell(
         expanded_sca_sock = str(expand_path(ssh_auth_sock))
 
         # Give sockets a moment to stabilize before first check
-        time.sleep(2)
+        _sleep_unless_exiting(2)
 
         while True:
             if sca_exiting:
                 log_info("Exiting...")
                 break
+
+            # Reap a multiplexer that ended with its forwarder (no defunct entries)
+            multiprocessing.active_children()
 
             # Check the appropriate socket (prefer mux, fallback to remote agent)
             socket_to_check = expanded_mux_sock
@@ -431,7 +459,7 @@ def execute_command_or_shell(
             else:
                 print(".", end="", file=sys.stderr, flush=True)
 
-            time.sleep(CHECK_SECONDS)
+            _sleep_unless_exiting(CHECK_SECONDS)
 
     else:
         # Default: Start Interactive Subshell
@@ -492,9 +520,6 @@ def setup_new_connection(
     if level is not None and level != MAX_LEVEL and level < my_level:
         log_warn(f"LOWER level to {level}")
         my_level = level
-    elif level is None:
-        log_error("Cannot find your level (Maybe something is not working). Stopping")
-        sys.exit(1)
 
     # Start remote agent
     try:
@@ -533,7 +558,6 @@ def setup_new_connection(
     # Setup multiplexer
     omux_socket = None
     omux_pid = None
-    skip_symlink = False
 
     # Expand socket path before checking
     expanded_sca_sock = str(expand_path(sca_ssh_auth_sock))
@@ -549,11 +573,11 @@ def setup_new_connection(
                 playbook_dir,
                 expanded_sca_sock,
                 org_sock_for_mux,
-                reverse=reverse
+                reverse=reverse,
+                watch_pid=ssh_pid
             )
             omux_socket = mux_result["socket"]
             omux_pid = mux_result["pid"]
-            skip_symlink = False
         except Exception as e:
             log_error(f"Failed to setup Python multiplexer: {e}")
             sys.exit(1)
@@ -562,8 +586,7 @@ def setup_new_connection(
         _started_mux_pid = omux_pid  # Track that we started this process
 
         # Create symlink if needed
-        if not skip_symlink:
-            _create_symlink_if_needed(omux_socket, mux_ssh_auth_sock)
+        _create_symlink_if_needed(omux_socket, mux_ssh_auth_sock)
 
         os.environ["ORG_MUX_SSH_AUTH_SOCK"] = omux_socket
         # Use expanded path for environment variable
@@ -572,18 +595,7 @@ def setup_new_connection(
 
         log_info(f"Verifying with: 'SSH_AUTH_SOCK={expanded_mux_sock} ssh-add -l'")
         log_success("You can now use this key (even not in this SUBSHELL, thanks to .ssh/config magic)")
-        try:
-            result = subprocess.run(
-                ["ssh-add", "-l"],
-                env={"SSH_AUTH_SOCK": expanded_mux_sock, **os.environ},
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            for line in result.stdout.splitlines():
-                log_info(f"{color_value()}{line}{color_reset()}")
-        except Exception:
-            pass
+        _log_agent_keys(expanded_mux_sock)
     else:
         log_error(f"Remote agent socket not available: {expanded_sca_sock}")
         log_debug(f"Socket exists: {Path(expanded_sca_sock).exists()}")
@@ -618,10 +630,15 @@ def use_existing_connection(
         has_local_agent = True
     elif os.environ.get("SSH_AUTH_SOCK") and verify_socket_working(os.environ["SSH_AUTH_SOCK"]):
         current_sock = os.environ["SSH_AUTH_SOCK"]
-        if current_sock != sca_ssh_auth_sock and current_sock != mux_ssh_auth_sock:
+        if not _is_own_socket(current_sock, sca_ssh_auth_sock, mux_ssh_auth_sock):
             has_local_agent = True
 
-    if not has_local_agent:
+    # The level of a running connection does not change: reuse the one recorded
+    # when it was set up instead of logging in to the key server on every call
+    my_level = read_patched_level(playbook_dir)
+
+    # A local key is only needed to ask for the level or to build a new multiplexer
+    if not has_local_agent and (my_level is None or not verify_socket_working(mux_ssh_auth_sock)):
         # Check if mux socket has local key
         id_file = find_identity_file()
         needs_local_key = True
@@ -642,17 +659,21 @@ def use_existing_connection(
                 log_warn(f"Failed to create temporary agent: {e}")
 
     # Determine level
-    try:
-        my_level = determine_security_level(
-            playbook_dir, ssh_config_file,
-            mux_ssh_auth_sock=mux_ssh_auth_sock,
-            temp_agent_sock=temp_agent_sock,
-            use_identity_file=bool(temp_agent_sock),
-            identity_file=str(find_identity_file()) if find_identity_file() else None
-        )
-    except Exception as e:
-        log_error(f"Failed to determine security level: {e}")
-        sys.exit(1)
+    if my_level is not None:
+        log_debug(f"Using level {my_level} recorded for the running connection")
+    else:
+        id_file = find_identity_file()
+        try:
+            my_level = determine_security_level(
+                playbook_dir, ssh_config_file,
+                mux_ssh_auth_sock=mux_ssh_auth_sock,
+                temp_agent_sock=temp_agent_sock,
+                use_identity_file=bool(temp_agent_sock),
+                identity_file=str(id_file) if id_file else None
+            )
+        except Exception as e:
+            log_error(f"Failed to determine security level: {e}")
+            sys.exit(1)
 
     # Patch SSH config
     patch_jump_aliases(playbook_dir, ssh_config_file, my_level)
@@ -673,7 +694,7 @@ def use_existing_connection(
             local_agent_sock = org_ssh_auth_sock
         elif os.environ.get("SSH_AUTH_SOCK") and verify_socket_working(os.environ["SSH_AUTH_SOCK"]):
             current_sock = os.environ["SSH_AUTH_SOCK"]
-            if current_sock != sca_ssh_auth_sock and current_sock != mux_ssh_auth_sock:
+            if not _is_own_socket(current_sock, sca_ssh_auth_sock, mux_ssh_auth_sock):
                 local_agent_sock = current_sock
 
     # Expand socket paths before checking
@@ -699,11 +720,11 @@ def use_existing_connection(
                 playbook_dir,
                 expanded_sca_sock,
                 org_sock_for_mux,
-                reverse=reverse
+                reverse=reverse,
+                watch_pid=find_socket_owner_pid(expanded_sca_sock)
             )
             omux_socket = mux_result["socket"]
             omux_pid = mux_result["pid"]
-            skip_symlink = False
         except Exception as e:
             log_error(f"Failed to setup Python multiplexer: {e}")
             return {
@@ -718,8 +739,7 @@ def use_existing_connection(
         mux_pid = omux_pid
         _started_mux_pid = omux_pid  # Track that we started this process
 
-        if not skip_symlink:
-            _create_symlink_if_needed(omux_socket, mux_ssh_auth_sock)
+        _create_symlink_if_needed(omux_socket, mux_ssh_auth_sock)
 
         os.environ["ORG_MUX_SSH_AUTH_SOCK"] = omux_socket
         # Use expanded path for environment variable
@@ -748,18 +768,7 @@ def use_existing_connection(
 
     # Show available keys
     log_info(f"Verifying with: 'SSH_AUTH_SOCK={final_sock} ssh-add -l'")
-    try:
-        result = subprocess.run(
-            ["ssh-add", "-l"],
-            env={"SSH_AUTH_SOCK": final_sock, **os.environ},
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        for line in result.stdout.splitlines():
-            log_info(f"{color_value()}{line}{color_reset()}")
-    except Exception:
-        pass
+    _log_agent_keys(final_sock)
 
     # Return None for PIDs since we didn't start them (they're from existing connection)
     return {
@@ -799,7 +808,12 @@ def main():
     sca_ssh_auth_sock = os.environ.get("SCA_SSH_AUTH_SOCK", str(Path.home() / ".ssh" / "scadev-agent.sock"))
     mux_ssh_auth_sock = os.environ.get("MUX_SSH_AUTH_SOCK", str(Path.home() / ".ssh" / "scadev-mux.sock"))
     rusername = os.environ.get("RUSERNAME", "")
-    org_ssh_auth_sock = os.environ.get("ORG_SSH_AUTH_SOCK", os.environ.get("SSH_AUTH_SOCK", ""))
+    org_ssh_auth_sock = _local_agent_socket(sca_ssh_auth_sock, mux_ssh_auth_sock)
+
+    # Parse CLI arguments first: --help, --list, --find, --add and --kill exit
+    # here with their own status and need no remote username
+    os.environ.setdefault("PLAYBOOK_DIR", playbook_dir)
+    cli.cli_main()
 
     # If RUSERNAME is not set, try to read from localvars.yml
     if not rusername:
@@ -820,16 +834,6 @@ def main():
         log_error("Example: export RUSERNAME=wb")
         sys.exit(1)
 
-    # Parse CLI arguments using argparse
-    if cli and hasattr(cli, 'cli_main'):
-        try:
-            result = cli.cli_main()
-            # cli_main() returns None to continue, or raises SystemExit if handled
-            # If it returns, we continue to main logic
-        except SystemExit:
-            # CLI handled the command (--list, --find, --add, --kill, --help)
-            return
-
     # Get options from environment (set by CLI)
     reverse = os.environ.get("REVERSE") == "1"
     level_str = os.environ.get("LEVEL")
@@ -840,19 +844,22 @@ def main():
     conn_status = check_existing_connections(sca_ssh_auth_sock, mux_ssh_auth_sock)
     my_socks_working = conn_status["working"]
 
-    # Validate local agent
-    try:
-        agent_info = validate_local_agent(org_ssh_auth_sock)
-        temp_agent_sock = agent_info.get("temp_agent_sock")
-        temp_agent_pid = agent_info.get("temp_agent_pid")
-        use_identity_file = agent_info.get("use_identity_file", False)
-        identity_file = agent_info.get("identity_file")
-    except RuntimeError as e:
-        log_error(str(e))
-        sys.exit(1)
-
     # Setup connection
+    temp_agent_sock = None
+    temp_agent_pid = None
     if not my_socks_working:
+        # Validate local agent. Only a new connection needs it: this may start a
+        # temporary agent and ask for the key passphrase
+        try:
+            agent_info = validate_local_agent(org_ssh_auth_sock)
+            temp_agent_sock = agent_info.get("temp_agent_sock")
+            temp_agent_pid = agent_info.get("temp_agent_pid")
+            use_identity_file = agent_info.get("use_identity_file", False)
+            identity_file = agent_info.get("identity_file")
+        except RuntimeError as e:
+            log_error(str(e))
+            sys.exit(1)
+
         result = setup_new_connection(
             playbook_dir, ssh_config_file,
             sca_ssh_auth_sock, mux_ssh_auth_sock,

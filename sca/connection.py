@@ -374,7 +374,7 @@ def check_existing_connections(
     # Only kill processes if NEITHER socket is working
     if not sca_sock and not mux_sock:
         log_info("Cleaning up stale connections")
-        kill_all_sca_processes()
+        kill_all_sca_processes(expanded_mux_sock)
         log_info("Removing stale socket files")
         # Expand paths before checking/removing
         sca_sock_path = Path(expanded_sca_sock)
@@ -399,8 +399,9 @@ def check_existing_connections(
         if mux_socket_path.exists():
             # Mux socket exists but not working - clean it up (we'll use remote socket)
             log_info("Mux socket exists but not working, removing stale mux socket")
-            from .process import kill_processes, PROC_PYTHON_MUX
+            from .process import kill_processes, kill_mux_for_socket, PROC_PYTHON_MUX
             kill_processes(PROC_PYTHON_MUX, "SSH agent multiplexer")
+            kill_mux_for_socket(expanded_mux_sock)
             try:
                 if mux_socket_path.exists():
                     mux_socket_path.unlink()

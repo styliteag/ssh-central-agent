@@ -7,9 +7,67 @@ import stat
 import subprocess
 import time
 from pathlib import Path
+from typing import Dict, Optional, Tuple
 
-from .platform_utils import is_windows, is_named_pipe
+from .platform_utils import expand_path, is_windows, is_named_pipe
 from .logging_utils import log_debug
+
+
+# One sca run asks the same sockets for their keys a dozen times; every probe
+# is a fork and, for the mux, a round trip to the remote agent. Successful
+# answers are reused for a few seconds, failures never are.
+PROBE_CACHE_SECONDS = 5
+_probe_cache: Dict[Tuple[str, int, int, int], Tuple[float, str]] = {}
+
+
+def _socket_identity(socket_path: str) -> Optional[Tuple[str, int, int, int]]:
+    """Identify the socket file behind a path, so a recreated socket is a new entry."""
+    try:
+        st = os.stat(socket_path)
+    except OSError:
+        return None
+    return (socket_path, st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
+def list_agent_keys(socket_path: str) -> Optional[str]:
+    """
+    Return the "ssh-add -l" output of an agent socket.
+
+    Args:
+        socket_path: Path to the socket (~ and variables are expanded)
+
+    Returns:
+        The key listing, or None if the agent does not answer or holds no keys
+    """
+    if not socket_path:
+        return None
+    socket_path = str(expand_path(socket_path))
+
+    identity = _socket_identity(socket_path)
+    if identity:
+        cached = _probe_cache.get(identity)
+        if cached and time.monotonic() - cached[0] < PROBE_CACHE_SECONDS:
+            return cached[1]
+
+    env = os.environ.copy()
+    env["SSH_AUTH_SOCK"] = socket_path
+    try:
+        result = subprocess.run(
+            ["ssh-add", "-l"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+
+    if identity:
+        _probe_cache[identity] = (time.monotonic(), result.stdout)
+    return result.stdout
 
 
 def check_agent_socket(socket_path: str) -> bool:
@@ -24,6 +82,7 @@ def check_agent_socket(socket_path: str) -> bool:
     """
     if not socket_path:
         return False
+    socket_path = str(expand_path(socket_path))
 
     # On Windows, named pipes are handled differently
     if is_windows() and is_named_pipe(socket_path):
@@ -85,20 +144,7 @@ def _check_unix_socket_windows(socket_path: str) -> bool:
 
 def _test_socket_with_ssh_add(socket_path: str) -> bool:
     """Test socket by running ssh-add -l."""
-    env = os.environ.copy()
-    env["SSH_AUTH_SOCK"] = socket_path
-
-    try:
-        result = subprocess.run(
-            ["ssh-add", "-l"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5
-        )
-        return result.returncode == 0
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return False
+    return list_agent_keys(socket_path) is not None
 
 
 def verify_socket_working(socket_path: str) -> bool:
@@ -113,6 +159,7 @@ def verify_socket_working(socket_path: str) -> bool:
     """
     if not socket_path:
         return False
+    socket_path = str(expand_path(socket_path))
 
     # Check existence first
     if is_windows() and is_named_pipe(socket_path):

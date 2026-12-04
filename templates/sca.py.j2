@@ -23,7 +23,6 @@
 
 import os
 import sys
-from pathlib import Path
 
 # Set environment variables (same as original template)
 os.environ["RUSERNAME"] = "{{ remote_username }}"
@@ -36,19 +35,15 @@ os.environ["SCA_SCRIPT"] = __file__
 os.environ["MY_SSH_KEY"] = "{{ my_ssh_key }}"
 {% endif %}
 
-# Change to playbook directory so Python can find the sca package
-playbook_dir = Path("{{ playbook_dir }}").resolve()
-try:
-    os.chdir(playbook_dir)
-except OSError as e:
-    print(f"Error: Cannot change to directory: {playbook_dir}: {e}", file=sys.stderr)
+# The sca package lives in the playbook directory. It runs in this process:
+# the caller's working directory, signals and exit status stay untouched.
+playbook_dir = "{{ playbook_dir }}"
+if not os.path.isdir(os.path.join(playbook_dir, "sca")):
+    print(f"Error: SCA package not found in: {playbook_dir}", file=sys.stderr)
     sys.exit(1)
+sys.path.insert(0, playbook_dir)
 
-# Execute Python module
+# The guard matters: the multiplexer child process imports this file again
 if __name__ == "__main__":
-    # Use -m to run as module, which will handle imports correctly
-    import subprocess
-    try:
-        sys.exit(subprocess.run([sys.executable, "-m", "sca"] + sys.argv[1:]).returncode)
-    except KeyboardInterrupt:
-        sys.exit(130)
+    from sca.__main__ import main
+    main()

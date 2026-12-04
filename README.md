@@ -158,7 +158,7 @@ Use `sca` by default. Keep `sca.sh` only for legacy workflows or comparison.
 Start a shell with access to remote keys using the SSH Central Agent:
 
 ```bash
-sca
+sca -s
 ```
 
 Or use `eval \`sca -e\`` to set the SSH agent in your current shell (similar to `ssh-agent -s`):
@@ -181,12 +181,15 @@ sca --help      # Show help message
 Positional arguments are automatically treated as SSH arguments - `sca` is an SSH tool by default:
 
 ```bash
-sca user@hostname                    # Connect using remote agent (default)
+sca user@hostname                    # Connect using multiplexed agent (default)
+sca user@hostname ls -l              # Run a command on the host
 sca --key=local user@hostname        # Connect using local agent
-sca --key=mux user@hostname          # Connect using multiplexed agent
+sca --key=remote user@hostname       # Connect using remote agent
 ```
 
-When using SSH options that start with `-` (like `-p`, `-o`), use `--` to separate SCA options from SSH arguments:
+SCA options go **before** the hostname. Everything from the hostname on is passed to `ssh` unchanged, so `sca host ls -l` or `sca host -v` behave as with plain `ssh`. An SCA option right after the hostname (`sca host --key=local`) is rejected with a hint.
+
+SSH options placed before the hostname need `--` when they would otherwise be read as SCA options (`-v`, `-l`, `-e`, `-w`, `-s`, `-d`, `-r`, `-h`). Using `--` is always safe:
 
 ```bash
 sca --key=remote -- -p9922 root@10.20.3.254 hostname
@@ -208,16 +211,15 @@ Use `-s` or `--shell` to open a subshell with the MUX agent environment set, ins
 ```bash
 sca -s                               # Open subshell with MUX agent environment
 sca --shell                          # Same as above
-sca --shell --key=local              # Subshell with local agent
 ```
 
 ### Command Options
 
-**Basic Usage:**
+**Key Selection** (`--key` applies to direct connections and to `-e`; the subshell always gets the multiplexed agent):
 ```bash
-sca --key=local         # Start subshell with local key only
-sca --key=remote        # Start subshell with remote key only (default)
-sca --key=mux           # Start subshell with multiplexed agent (local + remote)
+sca --key=local user@host    # Local agent only
+sca --key=remote user@host   # Remote agent only
+sca --key=mux user@host      # Multiplexed agent (local + remote, default)
 ```
 
 **Host Management:**
@@ -229,9 +231,10 @@ sca --add hostname      # Add a new host to the configuration
 
 **Direct SSH Connection (default):**
 ```bash
-sca user@host                          # Connect using remote agent (default)
+sca user@host                          # Connect using multiplexed agent (default)
+sca user@host ls -l                    # Everything after the host is passed to ssh
 sca --key=local user@host              # Connect using local agent
-sca --key=mux user@host               # Connect using multiplexed agent
+sca --key=remote user@host             # Connect using remote agent
 sca --key=remote -- -p9922 root@10.20.3.254 hostname  # Use -- for SSH options starting with -
 sca --key=mux -- -p9922 user@host     # Connect using multiplexed agent with options
 ```
@@ -240,7 +243,6 @@ sca --key=mux -- -p9922 user@host     # Connect using multiplexed agent with opt
 ```bash
 sca -s                                 # Open subshell with MUX agent environment
 sca --shell                            # Same as above
-sca --shell --key=local                # Subshell with local agent only
 ```
 
 **Advanced Options:**

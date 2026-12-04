@@ -1,10 +1,13 @@
 """
 Multiplexer setup: Python (sshagentmux.py) implementation.
 """
+import contextlib
 import logging
 import multiprocessing
 import os
-from typing import Dict
+import sys
+from multiprocessing.connection import Connection
+from typing import Dict, Iterator, Optional
 
 from . import agentmux
 from .logging_utils import (
@@ -13,11 +16,64 @@ from .logging_utils import (
 from .socket_utils import wait_for_socket
 
 
+def _run_detached_mux(
+    ready_pipeout: Connection,
+    watch_pid: int,
+    primary_sock: str,
+    alternate_sock: str,
+    log_level: int
+) -> None:
+    """
+    Entry point of the multiplexer child process.
+
+    The multiplexer outlives the sca process that started it, so it leaves
+    that process's session first: a closed terminal or a Ctrl-C there must not
+    stop it.
+    """
+    if hasattr(os, "setsid"):
+        try:
+            os.setsid()
+        except OSError:
+            pass
+
+    agentmux.run_agentmux(ready_pipeout, watch_pid, primary_sock, alternate_sock, log_level)
+
+
+@contextlib.contextmanager
+def _detached_stdio(silence_stderr: bool) -> Iterator[None]:
+    """
+    Point stdin and stdout (optionally stderr) at /dev/null while children start.
+
+    Child processes inherit these descriptors and keep them for life. That
+    includes multiprocessing's resource tracker, which lives as long as the
+    multiplexer: left on our stdout it keeps the pipe of "eval $(sca -e)"
+    open and the calling shell waits forever.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    saved = []
+    try:
+        for fd in [0, 1] + ([2] if silence_stderr else []):
+            try:
+                saved.append((fd, os.dup(fd)))
+            except OSError:
+                continue  # descriptor is closed, nothing to protect
+            os.dup2(devnull, fd)
+        yield
+    finally:
+        for fd, copy in saved:
+            os.dup2(copy, fd)
+            os.close(copy)
+        os.close(devnull)
+
+
 def setup_python_multiplexer(
     playbook_dir: str,
     sca_ssh_auth_sock: str,
     org_ssh_auth_sock: str,
-    reverse: bool = False
+    reverse: bool = False,
+    watch_pid: Optional[int] = None
 ) -> Dict[str, str]:
     """
     Setup Python multiplexer (sshagentmux.py).
@@ -27,6 +83,8 @@ def setup_python_multiplexer(
         sca_ssh_auth_sock: Remote agent socket
         org_ssh_auth_sock: Local/temporary agent socket
         reverse: Whether to reverse agent order
+        watch_pid: Process the multiplexer lives with (the SSH agent forwarder);
+                   it exits when that process is gone. Default: this process
 
     Returns:
         Dictionary with 'socket' and 'pid' keys
@@ -74,14 +132,19 @@ def setup_python_multiplexer(
 
     # Start the handler in a child process and wait for the socket path
     ready_pipein, ready_pipeout = multiprocessing.Pipe()
-    parent_pid = os.getpid()
+    if not watch_pid:
+        watch_pid = os.getpid()
+    log_debug(f"Multiplexer lives as long as PID {watch_pid}")
 
     mux_process = multiprocessing.Process(
-        target=agentmux.run_agentmux,
-        args=(ready_pipeout, parent_pid, expanded_primary, expanded_alternate, log_level),
+        target=_run_detached_mux,
+        args=(ready_pipeout, watch_pid, expanded_primary, expanded_alternate, log_level),
         daemon=True
     )
-    mux_process.start()
+    # In -e mode the calling shell is not the place for the multiplexer log
+    quiet = os.environ.get("SHELL_MODE") == "1" and os.environ.get("DEBUG") != "1"
+    with _detached_stdio(silence_stderr=quiet):
+        mux_process.start()
     ready_pipeout.close()
 
     timeout_seconds = 5

@@ -57,14 +57,16 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 ./sca <hostname>
 ./sca user@<hostname>
 
-# Connect using specific key
+# sca options go before the host; everything from the host on is passed to ssh
+./sca <hostname> ls -l
+
+# Connect using specific key (default: mux)
 ./sca --key=local user@<hostname>
-./sca --key=mux user@<hostname>
+./sca --key=remote user@<hostname>
 
 # Open a subshell with MUX agent environment set
 ./sca -s
 ./sca --shell
-./sca --shell --key=local
 
 # List all configured hosts
 ./sca --list

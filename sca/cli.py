@@ -4,6 +4,7 @@ CLI interface using argparse (standard library).
 import argparse
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,16 @@ from .logging_utils import (
     log_error, log_info, log_success, highlight_line, color_file_header, color_reset,
     Colors, _should_use_colors
 )
+from .platform_utils import expand_path
 from .process import kill_all_sca_processes
+
+# sca's own options; anything else on the command line belongs to ssh
+SHORT_FLAGS = "hvdrwes"
+LONG_FLAGS = {
+    "--help", "--version", "--debug", "--reverse", "--wait", "--env",
+    "--shell", "--list", "--kill"
+}
+LONG_VALUE_OPTIONS = {"--level", "--key", "--find", "--add"}
 
 
 def list_hosts(playbook_dir: str) -> None:
@@ -175,32 +185,109 @@ def add_host(playbook_dir: str, hostname: str) -> None:
         sys.exit(1)
 
     try:
-        subprocess.run([str(addhost_script), hostname], check=True)
+        # addhost appends to the relative path hosts/<file>
+        subprocess.run([str(addhost_script), hostname], check=True, cwd=playbook_dir)
     except subprocess.CalledProcessError as e:
         log_error(f"Failed to add host: {e}")
         sys.exit(1)
 
 
+def _socket_paths() -> tuple[Path, Path]:
+    """Return the expanded (remote agent socket, mux socket) paths."""
+    sca_ssh_auth_sock = os.environ.get("SCA_SSH_AUTH_SOCK", str(Path.home() / ".ssh" / "scadev-agent.sock"))
+    mux_ssh_auth_sock = os.environ.get("MUX_SSH_AUTH_SOCK", str(Path.home() / ".ssh" / "scadev-mux.sock"))
+    return expand_path(sca_ssh_auth_sock), expand_path(mux_ssh_auth_sock)
+
+
 def kill_all() -> None:
     """Kill all agents and remote connections."""
-    sca_ssh_auth_sock = os.environ.get("SCA_SSH_AUTH_SOCK", "")
-    mux_ssh_auth_sock = os.environ.get("MUX_SSH_AUTH_SOCK", "")
+    sca_sock, mux_sock = _socket_paths()
 
     log_info("Killing all agents and remote connections...")
-    kill_all_sca_processes()
+    # Before the socket files go: the multiplexer is found through its socket
+    kill_all_sca_processes(str(mux_sock))
     log_info("Removing socket files")
 
-    for sock in [sca_ssh_auth_sock, mux_ssh_auth_sock]:
-        if sock:
-            sock_path = Path(sock)
-            if sock_path.exists():
-                try:
-                    sock_path.unlink()
-                except OSError:
-                    pass
+    for sock_path in [sca_sock, mux_sock]:
+        # is_symlink(): the mux socket may be a dangling symlink by now
+        if sock_path.is_symlink() or sock_path.exists():
+            try:
+                sock_path.unlink()
+            except OSError:
+                pass
 
     log_success("All agents and connections killed")
     sys.exit(0)
+
+
+def _short_cluster_takes_next(token: str) -> Optional[bool]:
+    """
+    Classify a "-x" token.
+
+    Returns:
+        None if the token is not a cluster of sca short options, otherwise
+        whether it consumes the next token as its value ("-l 2" vs "-l2")
+    """
+    body = token[1:]
+    if not body:
+        return None
+    for pos, char in enumerate(body):
+        if char == "l":
+            return pos == len(body) - 1
+        if char not in SHORT_FLAGS:
+            return None
+    return False
+
+
+def split_argv(argv: list[str]) -> tuple[list[str], list[str]]:
+    """
+    Split the command line into sca options and SSH arguments.
+
+    sca options end at "--" or at the first token that is not a sca option.
+    Everything from there on belongs to ssh, so "sca host ls -l" keeps its -l.
+
+    Returns:
+        Tuple of (sca options, SSH arguments)
+    """
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == "--":
+            return argv[:i], argv[i + 1:]
+
+        if token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if name not in LONG_FLAGS and name not in LONG_VALUE_OPTIONS:
+                # ssh has no long options, so this is a typo, not an SSH argument
+                log_error(f"Unknown option: {token}")
+                sys.exit(1)
+            takes_next = name in LONG_VALUE_OPTIONS and "=" not in token
+        elif token.startswith("-"):
+            takes_next = _short_cluster_takes_next(token)
+        else:
+            takes_next = None
+
+        if takes_next is None:
+            _reject_option_after_host(argv[i:])
+            return argv[:i], argv[i:]
+        i += 2 if takes_next else 1
+
+    return argv, []
+
+
+def _reject_option_after_host(ssh_args: list[str]) -> None:
+    """
+    Stop with a clear message on "sca host --key=local".
+
+    ssh has no long options and would fail with "unknown option -- -".
+    Later tokens are left alone: they may belong to the remote command.
+    """
+    if len(ssh_args) < 2 or ssh_args[0].startswith("-"):
+        return
+    name = ssh_args[1].split("=", 1)[0]
+    if name in LONG_FLAGS or name in LONG_VALUE_OPTIONS:
+        log_error(f"Option {ssh_args[1]} must come before the host (everything after the host is passed to ssh)")
+        sys.exit(1)
 
 
 def _print_help() -> None:
@@ -230,6 +317,8 @@ def _print_help() -> None:
         f"{B}Usage:{R}  {sca} [OPTIONS] [user@]hostname [ssh-args ...]",
         f"        {sca} -s [OPTIONS]",
         "",
+        "        Options go before the hostname; everything after it is passed to ssh.",
+        "",
         f"{B}Options:{R}",
         f"  {C}-h{R}, {C}--help{R}              Show this help message and exit",
         f"  {C}-v{R}, {C}--version{R}           Show version information and exit",
@@ -239,10 +328,10 @@ def _print_help() -> None:
         f"  {C}-e{R}, {C}--env{R}               Output environment variables in shell format",
         f"  {C}-l{R}, {C}--level{R} {Y}LEVEL{R}       Set security level (0-3, default: auto-detect)",
         f"  {C}--key{R} {Y}{{local,remote,mux}}{R}",
-        f"                          Specify which key to use",
+        "                          Specify which key to use",
         f"                            {Y}local{R}:  Use local SSH agent only",
-        f"                            {Y}remote{R}: Use remote SSH agent only (default)",
-        f"                            {Y}mux{R}:    Use multiplexed agent (local + remote)",
+        f"                            {Y}remote{R}: Use remote SSH agent only",
+        f"                            {Y}mux{R}:    Use multiplexed agent (local + remote, default)",
         f"  {C}-s{R}, {C}--shell{R}             Open a subshell with the MUX agent environment set",
         f"  {C}--list{R}                List all configured hosts",
         f"  {C}--find{R} {Y}HOSTNAME{R}       Find and display information about a specific host",
@@ -252,14 +341,14 @@ def _print_help() -> None:
         "",
         f"{B}Examples:{R}",
         f"  {CM}# Direct SSH connection (default){R}",
-        ex(n + 1 + 9,          f"{sca} {Y}user@host{R}",                                         "Connect using remote agent"),
+        ex(n + 1 + 9,          f"{sca} {Y}user@host{R}",                                         "Connect using multiplexed agent"),
+        ex(n + 1 + 9 + 6,      f"{sca} {Y}user@host ls -l{R}",                                   "Run a command on the host"),
         ex(n + 12 + 1 + 9,     f"{sca} {C}--key=local{R} {Y}user@host{R}",                       "Connect using local agent"),
-        ex(n + 10 + 1 + 9,     f"{sca} {C}--key=mux{R} {Y}user@host{R}",                         "Connect using multiplexed agent"),
+        ex(n + 13 + 1 + 9,     f"{sca} {C}--key=remote{R} {Y}user@host{R}",                      "Connect using remote agent"),
         ex(n + 13 + 1 + 19,    f"{sca} {C}--key=remote{R} {C}--{R} {Y}-p9922 root@host{R}",      "SSH options after --"),
         "",
         f"  {CM}# Subshell mode{R}",
         ex(n + 3,              f"{sca} {C}-s{R}",                                                 "Open subshell with MUX agent env"),
-        ex(n + 8 + 1 + 11,     f"{sca} {C}--shell{R} {C}--key=local{R}",                          "Subshell with local agent only"),
         "",
         f"  {CM}# Environment & management{R}",
         ex(6 + n + 16,         f"eval `{sca} {C}-e{R} {C}--key=local{R}`",                        "Set SSH_AUTH_SOCK in current shell"),
@@ -298,13 +387,12 @@ def cli_main() -> Optional[None]:
     parser.add_argument("-s", "--shell", dest="subshell_mode", action="store_true", help="Open a subshell with the MUX agent environment set")
     parser.add_argument("--kill", dest="kill_flag", action="store_true", help="Kill all agents and remote connections")
 
-    # Parse known args, leaving unknown args for SSH
-    args, ssh_args = parser.parse_known_args()
+    # sca options come first; the rest of the command line is for SSH
+    sca_argv, ssh_args = split_argv(sys.argv[1:])
+    args = parser.parse_args(sca_argv)
 
     # Handle --version
     if args.version:
-        from .platform_utils import expand_path
-
         python_exe = sys.executable
         # Try to get the real path (resolve symlinks)
         try:
@@ -315,13 +403,8 @@ def cli_main() -> Optional[None]:
             pass
 
         # Get socket paths (use defaults if not in environment)
-        sca_ssh_auth_sock = os.environ.get("SCA_SSH_AUTH_SOCK", str(Path.home() / ".ssh" / "scadev-agent.sock"))
-        mux_ssh_auth_sock = os.environ.get("MUX_SSH_AUTH_SOCK", str(Path.home() / ".ssh" / "scadev-mux.sock"))
+        sca_sock, mux_sock = _socket_paths()
         org_ssh_auth_sock = os.environ.get("ORG_SSH_AUTH_SOCK", os.environ.get("SSH_AUTH_SOCK", ""))
-
-        # Expand paths
-        sca_sock = str(expand_path(sca_ssh_auth_sock))
-        mux_sock = str(expand_path(mux_ssh_auth_sock))
         local_sock = str(expand_path(org_ssh_auth_sock)) if org_ssh_auth_sock else "(not set)"
 
         print("SCA - SSH Central Agent (Python version)", file=sys.stderr)
@@ -333,7 +416,7 @@ def cli_main() -> Optional[None]:
         sys.exit(0)
 
     # Handle --help or no arguments (no options and no SSH args)
-    if args.help or (len(sys.argv) == 1 and not ssh_args):
+    if args.help or (not sca_argv and not ssh_args):
         _print_help()
         sys.exit(0)
 
@@ -380,7 +463,8 @@ def cli_main() -> Optional[None]:
         os.environ["SUBSHELL_MODE"] = "1"
     elif ssh_args:
         os.environ["SSH_MODE"] = "1"
-        os.environ["SSH_ARGS"] = " ".join(ssh_args)
+        # shlex.join: __main__ splits this again, quoting must survive the trip
+        os.environ["SSH_ARGS"] = shlex.join(ssh_args)
 
     # Return None to continue to main logic
     return None

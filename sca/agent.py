@@ -10,6 +10,7 @@ from typing import Optional, Tuple, List
 from .platform_utils import get_ssh_dir, expand_path
 from .logging_utils import log_info, log_error, log_success, log_debug
 from .process import kill_if_exists
+from .socket_utils import list_agent_keys
 
 
 def find_identity_file() -> Optional[Path]:
@@ -117,18 +118,8 @@ def setup_temp_agent(identity_file: Path) -> Tuple[str, int]:
         log_debug(f"  PID: {temp_pid}")
         log_debug(f"  Socket: {temp_socket}")
         log_debug("  Keys in temporary agent:")
-        try:
-            result = subprocess.run(
-                ["ssh-add", "-l"],
-                env={"SSH_AUTH_SOCK": temp_socket, **os.environ},
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            for line in result.stdout.splitlines():
-                log_debug(f"    {line}")
-        except Exception as e:
-            log_debug(f"    Error listing keys: {e}")
+        for line in (list_agent_keys(temp_socket) or "").splitlines():
+            log_debug(f"    {line}")
 
     return temp_socket, temp_pid
 
@@ -204,22 +195,9 @@ def get_agent_key_count(socket_path: str) -> int:
     Returns:
         Number of keys (0 if error or no keys)
     """
-    try:
-        result = subprocess.run(
-            ["ssh-add", "-l"],
-            env={"SSH_AUTH_SOCK": socket_path, **os.environ},
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0:
-            # Count non-empty lines (each key is one line)
-            lines = [line for line in result.stdout.splitlines() if line.strip()]
-            return len(lines)
-    except Exception as e:
-        log_debug(f"Error getting key count: {e}")
-
-    return 0
+    # Count non-empty lines (each key is one line)
+    keys = list_agent_keys(socket_path) or ""
+    return len([line for line in keys.splitlines() if line.strip()])
 
 
 def get_key_fingerprint(identity_file: Path) -> Optional[str]:
@@ -262,17 +240,4 @@ def check_key_in_agent(socket_path: str, fingerprint: str) -> bool:
     Returns:
         True if key is found in agent
     """
-    try:
-        result = subprocess.run(
-            ["ssh-add", "-l"],
-            env={"SSH_AUTH_SOCK": socket_path, **os.environ},
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0:
-            return fingerprint in result.stdout
-    except Exception as e:
-        log_debug(f"Error checking key in agent: {e}")
-
-    return False
+    return fingerprint in (list_agent_keys(socket_path) or "")

@@ -3,8 +3,33 @@ Configuration management and SSH config patching.
 """
 import re
 from pathlib import Path
+from typing import Optional
 
 from .logging_utils import log_info, log_debug
+
+
+def read_patched_level(playbook_dir: str) -> Optional[int]:
+    """
+    Return the level recorded by the last patch_jump_aliases() run.
+
+    Every new connection patches the config for its level, so this is the
+    level the running remote agent was started with.
+
+    Args:
+        playbook_dir: Directory containing SSH config files
+
+    Returns:
+        The recorded level, or None if there is no usable status file
+    """
+    status_file = Path(playbook_dir) / ".sca-jump-level"
+    try:
+        with open(status_file, 'r') as f:
+            for line in f:
+                if line.startswith("LEVEL="):
+                    return int(line.split("=", 1)[1].strip())
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def patch_jump_aliases(

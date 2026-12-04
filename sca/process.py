@@ -3,10 +3,14 @@ Cross-platform process management utilities (standard library only).
 """
 import os
 import signal
+import socket
+import struct
 import subprocess
+import sys
+from typing import Optional
 
 from .logging_utils import log_info, log_debug
-from .platform_utils import is_windows
+from .platform_utils import expand_path, is_windows
 
 # Process name constants
 PROC_SSH_RAGENT = " ragent "
@@ -91,11 +95,78 @@ def kill_process_by_name(process_name: str) -> None:
         log_debug(f"No processes found with name: {process_name}")
 
 
-def kill_all_sca_processes() -> None:
-    """Kill all SCA-related processes."""
+def find_socket_owner_pid(socket_path: str) -> Optional[int]:
+    """
+    Ask the kernel which process listens on a Unix socket.
+
+    Args:
+        socket_path: Path to the socket (symlinks are followed)
+
+    Returns:
+        PID of the listening process, or None if unknown
+    """
+    if not socket_path or is_windows():
+        return None
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2)
+            sock.connect(str(expand_path(socket_path)))
+            if sys.platform == "darwin":
+                # SOL_LOCAL / LOCAL_PEERPID from <sys/un.h>, not exported by the socket module
+                data = sock.getsockopt(0, 0x002, struct.calcsize("i"))
+                pid = struct.unpack("i", data)[0]
+            elif sys.platform.startswith("linux"):
+                data = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                pid = struct.unpack("3i", data)[0]
+            else:
+                return None
+    except (OSError, struct.error) as e:
+        log_debug(f"Cannot determine owner of socket {socket_path}: {e}")
+        return None
+
+    return pid if pid > 0 else None
+
+
+def kill_mux_for_socket(mux_socket: str) -> None:
+    """
+    Kill the embedded multiplexer that listens on the mux socket.
+
+    The embedded multiplexer is a multiprocessing child: its command line does
+    not contain PROC_PYTHON_MUX, so kill_processes() cannot find it.
+
+    Args:
+        mux_socket: Path to the mux socket (usually a symlink into a temp dir)
+    """
+    pid = find_socket_owner_pid(mux_socket)
+    if not pid or pid == os.getpid():
+        return
+
+    link = expand_path(mux_socket)
+    target = link.resolve()
+    kill_if_exists(pid, "SSH agent multiplexer")
+
+    # A terminated multiplexer cannot remove its own temp socket
+    if target != link and target.name == "ssh_auth.sock":
+        try:
+            target.unlink()
+            target.parent.rmdir()
+        except OSError as e:
+            log_debug(f"Could not remove multiplexer socket {target}: {e}")
+
+
+def kill_all_sca_processes(mux_socket: Optional[str] = None) -> None:
+    """
+    Kill all SCA-related processes.
+
+    Args:
+        mux_socket: Path to the mux socket, to also find the embedded multiplexer
+    """
     log_info("Killing all SCA-related processes")
     kill_processes(PROC_SSH_RAGENT, "SSH agent forwarder")
     kill_processes(PROC_PYTHON_MUX, "SSH agent multiplexer")
+    if mux_socket:
+        kill_mux_for_socket(mux_socket)
 
 
 def check_ssh_agent_running() -> bool:
