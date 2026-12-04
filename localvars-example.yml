@@ -4,8 +4,24 @@
 # then run the playbook:
 # ansible-playbook playbook.yml
 
+# SCA key server: host, host:port or [ipv6]:port.
+# Entries without a port use sca_key_server_port.
 sca_key_server: ip_or_hostname_of_the_sca_key_server
 sca_key_server_port: port_of_the_sca_key_server
+
+# Several key servers (e.g. internal and public address): give a list.
+# ssh tries them in order on every connection and uses the first one that
+# accepts a TCP connection within sca_key_server_probe_timeout seconds.
+# The last entry is the fallback and is not probed.
+# Applies to sca-key and the jump hosts; sca prints the one it used:
+#   INFO: Using SCA key server 203.0.113.3:2222
+# The entry port applies to sca-key and jump level 0;
+# jump levels 1-3 keep their ports 9901-9903.
+# Needs OpenSSH 9.4+ (Match tagged).
+#sca_key_server:
+#  - internal_ip_of_the_sca_key_server
+#  - public_ip_of_the_sca_key_server:2222
+#sca_key_server_probe_timeout: 1
 
 # Set to your Username on the remote servers
 remote_username: CHANGE_ME

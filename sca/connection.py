@@ -28,6 +28,36 @@ SSH_RETRY_DELAY = 1
 SSH_INITIAL_DELAY = 0.1
 
 
+def resolve_key_server(playbook_dir: str, ssh_config_file: str) -> Optional[str]:
+    """
+    Return the "host:port" ssh resolves for sca-key.
+
+    With a list in sca_key_server this runs the same reachability probes
+    (Match exec) as the real connection, so it names the server in use.
+    """
+    config_path = Path(playbook_dir) / f"{ssh_config_file}_single"
+    try:
+        result = subprocess.run(
+            ["ssh", "-G", "-F", str(config_path), "sca-key"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log_debug(f"Could not resolve sca-key with ssh -G: {e}")
+        return None
+
+    values: Dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("hostname", "port"):
+            values[key] = value
+    host = values.get("hostname")
+    if not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{host}:{values.get('port', '22')}"
+
+
 def determine_security_level(
     playbook_dir: str,
     ssh_config_file: str,
@@ -53,6 +83,10 @@ def determine_security_level(
     Raises:
         RuntimeError: If security level cannot be determined
     """
+    key_server = resolve_key_server(playbook_dir, ssh_config_file)
+    if key_server:
+        log_info(f"Using SCA key server {key_server}")
+
     # If we have a mux socket with the local key, use it directly
     # Otherwise, use build_ssh_cmd which will use temp agent or identity file
     ssh_cmd_list = None

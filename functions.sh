@@ -606,9 +606,23 @@ build_ssh_cmd() {
     echo "$cmd"
 }
 
+# Print the "host:port" ssh resolves for sca-key. With a list in
+# sca_key_server this runs the same reachability probes (Match exec) as the
+# real connection, so it names the server in use.
+resolve_key_server() {
+    ssh -G -F "$PLAYBOOK_DIR/${SSH_CONFIG_FILE}_single" sca-key </dev/null 2>/dev/null |
+        awk '$1 == "hostname" { h = $2 } $1 == "port" { p = $2 }
+             END { if (h != "") { if (h ~ /:/) h = "[" h "]"; print h ":" (p != "" ? p : 22) } }'
+}
+
 # Determine user security level
 determine_security_level() {
-    local ssh_cmd ssh_output ssh_exit_code my_level
+    local ssh_cmd ssh_output ssh_exit_code my_level key_server
+
+    key_server=$(resolve_key_server)
+    if [ -n "$key_server" ]; then
+        log_info "Using SCA key server $key_server"
+    fi
     
     # If we have a mux socket with the local key, use it directly
     # Otherwise, use build_ssh_cmd which will use temp agent or identity file

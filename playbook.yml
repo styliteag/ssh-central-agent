@@ -25,6 +25,8 @@
     # Set this in localvars.yml to use a specific key for SCA connections
     # Example: my_ssh_key: ~/.ssh/id_ed25519
     my_ssh_key: ~/.ssh/id_unused
+    # Connect timeout (seconds) per server when sca_key_server is a list
+    sca_key_server_probe_timeout: 1
     ssh_config_file: config
     bindir: /usr/local/bin
     # Do we need sudo to copy to bindir?

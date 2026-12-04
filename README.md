@@ -126,8 +126,8 @@ ssh-add ~/.ssh/id_ed25519
    cp localvars-example.yml localvars.yml
    
    # Edit localvars.yml and set:
-   # - sca_key_server: IP or hostname of your SCA key server
-   # - sca_key_server_port: Port number
+   # - sca_key_server: host or host:port of your SCA key server, or a list tried in order
+   # - sca_key_server_port: Default port for entries without :port
    # - remote_username: Your username on remote servers
    # - my_ssh_key: (optional) Custom key for SCA connections, e.g., ~/.ssh/id_ed25519_sca
    ```
