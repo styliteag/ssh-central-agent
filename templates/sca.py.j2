@@ -31,7 +31,7 @@ os.environ["MUX_SSH_AUTH_SOCK"] = "{{ mux_auth_sock }}"
 os.environ["PLAYBOOK_DIR"] = "{{ playbook_dir }}"
 os.environ["SSH_CONFIG_FILE"] = "{{ ssh_config_file }}"
 os.environ["SCA_SCRIPT"] = __file__
-{% if my_ssh_key is defined and my_ssh_key != '~/.ssh/id_unused' %}
+{% if use_my_ssh_key %}
 os.environ["MY_SSH_KEY"] = "{{ my_ssh_key }}"
 {% endif %}
 

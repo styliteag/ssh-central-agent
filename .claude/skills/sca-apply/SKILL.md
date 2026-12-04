@@ -64,9 +64,9 @@ directly — they are generated and will be overwritten.
    ```
 3. **Dry-run first** and show the diff to the user:
    ```bash
-   ansible-playbook playbook.yml --check --diff
+   python3 -m sca.install --check --diff
    ```
-4. **Real run only with explicit consent** — say what it touches beyond the
+4. **Real run (`python3 -m sca.install`) only with explicit consent** — say what it touches beyond the
    repo: `~/.ssh/config` (Include lines), `~/.zshrc`, `~/.bashrc`
    (blockinfile), `<bindir>/sca` symlinks.
 5. **Post-verify** (all read-only):

@@ -1,8 +1,11 @@
 # Example of localvars.yml file
 # copy this file to localvars.yml and change the values
 #
-# then run the playbook:
-# ansible-playbook playbook.yml
+# then run the installer:
+# ./install.py
+#
+# Only a YAML subset is read (see sca/localvars.py): key: value,
+# key: [a, b] and block lists of "- item" lines.
 
 # SCA key server: host, host:port or [ipv6]:port.
 # Entries without a port use sca_key_server_port.

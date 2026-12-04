@@ -28,7 +28,8 @@ The system relies on three main pillars:
 -   **`addhost`** - Script to add new hosts to the configuration.
 
 ### Configuration Management
--   **`playbook.yml`**: Ansible playbook for system deployment and configuration.
+-   **`sca/install.py`**: Installer (`python3 -m sca.install [--check] [--diff]`): renders templates via `sca/template.py` with variables from `sca/localvars.py`, updates rc files, bindir links and `~/.ssh/config` includes.
+-   **`playbook.yml`**: Legacy Ansible equivalent of the installer, kept until it is retired; must produce identical files.
 -   **`config_single`**: **Generated** SSH config with Host blocks (sca-key, jump levels, wildcard suffix patterns). Loaded first via `~/.ssh/config`. **Do not edit directly.**
 -   **`config_match`**: **Generated** SSH config with Match blocks (common settings for tagged hosts). Loaded last via `~/.ssh/config`. **Do not edit directly.**
 -   **`hosts/`**: Directory containing individual host configuration files (YAML-like). Loaded between `config_single` and `config_match`.
@@ -89,7 +90,9 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 ### Configuration Management
 **Important**: `config_single` and `config_match` are generated files. Never edit them directly.
 1.  **Modify**: Edit templates (`templates/config_single.j2`, `templates/config_match.j2`), `localvars.yml`, files in `hosts/`, or `playbook.yml`.
-2.  **Apply**: Run `ansible-playbook playbook.yml` to regenerate the configuration.
+2.  **Apply**: Run `python3 -m sca.install` (preview with `--check --diff`) to regenerate the configuration.
+
+Templates are limited to the Jinja subset `sca/template.py` renders (`{{ name.attr }}`, `if [not] name`/`else`, `for … in name` with `loop.last`, comments). Derived values belong in `sca/localvars.py:derive_facts` and the matching `set_fact` tasks in `playbook.yml`.
 
 ### Custom SSH Key for SCA Connections
 
@@ -110,7 +113,7 @@ This key will be:
 ### Adding a New Host
 1.  Create or edit a file in `hosts/`.
 2.  Follow the existing format (Host, Hostname, User, Port, etc.).
-3.  Run the Ansible playbook to regenerate the config files.
+3.  No regeneration needed: `hosts/*` is included live by `~/.ssh/config`.
 
 ## Environment Variables
 Key environment variables used throughout the system:

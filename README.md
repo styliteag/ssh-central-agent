@@ -96,7 +96,7 @@ ssh-add ~/.ssh/id_ed25519
 
 ### Installation
 
-**Recommended location:** Check out the repository in `~/.ssh/sca`. The playbook will adapt to any location, but `~/.ssh/sca` is the recommended path.
+**Recommended location:** Check out the repository in `~/.ssh/sca`. The installer will adapt to any location, but `~/.ssh/sca` is the recommended path.
 
 **First-time setup:**
 
@@ -132,10 +132,12 @@ ssh-add ~/.ssh/id_ed25519
    # - my_ssh_key: (optional) Custom key for SCA connections, e.g., ~/.ssh/id_ed25519_sca
    ```
 
-4. **Run the Ansible playbook:**
+4. **Run the installer** (Python stdlib only, no Ansible needed):
    ```bash
-   ansible-playbook playbook.yml
+   ./install.py --check --diff   # preview, writes nothing
+   ./install.py
    ```
+   `ansible-playbook playbook.yml` still works and produces the same files.
 
   This will:
   - Generate the Python entrypoint `sca` and the legacy bash entrypoint `sca.sh`
@@ -143,7 +145,7 @@ ssh-add ~/.ssh/id_ed25519
   - Add `Include` lines to `~/.ssh/config` (load order: `config_single` → `hosts/*` → `config_match`)
   - Set up shell integration (.bashrc/.zshrc)
 
-**Note:** The playbook automatically adapts to wherever you've checked out the repository. See [SETUP.md](SETUP.md) for detailed setup instructions.
+**Note:** The installer automatically adapts to wherever you've checked out the repository. See [SETUP.md](SETUP.md) for detailed setup instructions.
 
 ### What’s New (Python Port)
 

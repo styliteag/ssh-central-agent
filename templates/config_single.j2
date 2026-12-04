@@ -20,31 +20,21 @@
 IgnoreUnknown WarnWeakCrypto
 WarnWeakCrypto no
 
-{# sca_key_server: one entry or a list tried in order. Entry: host, host:port
-   or [ipv6]:port; without a port, sca_key_server_port is used. #}
-{% set ns = namespace(servers=[]) %}
-{% for entry in ([sca_key_server] if sca_key_server is string else sca_key_server) %}
-{% set e = entry | string %}
-{% if (e.startswith('[') and ']:' in e) or e.count(':') == 1 %}
-{% set host, port = e.rsplit(':', 1) %}
-{% else %}
-{% set host, port = e, sca_key_server_port %}
-{% endif %}
-{% set ns.servers = ns.servers + [{'host': host.strip('[]'), 'port': port}] %}
-{% endfor %}
-{% set sca_key_servers = ns.servers %}
-{% set single_key_server = sca_key_servers | length == 1 %}
+{# sca_key_servers, first_key_server, single_key_server, multi_key_server and
+   use_my_ssh_key are derived from localvars.yml by sca/localvars.py:derive_facts
+   (and the set_fact task in playbook.yml). Keep this template to the subset
+   that sca/template.py renders; its docstring lists it. #}
 Host sca-key sca-key_my sca-key_local sca-key_org sca-key_direct sca-key_mux
     Tag sca-key
 	User {{ remote_username }}
 {% if single_key_server %}
-	HostName {{ sca_key_servers[0].host }}
-	Port {{ sca_key_servers[0].port }}
+	HostName {{ first_key_server.host }}
+	Port {{ first_key_server.port }}
 {% endif %}
 	ExitOnForwardFailure yes
 	ForwardAgent no
 	#IdentityAgent none
-{% if my_ssh_key is defined and my_ssh_key != '~/.ssh/id_unused' %}
+{% if use_my_ssh_key %}
 	IdentityFile {{ my_ssh_key }}
 {% endif %}
 	# TODO Change to SCA in the future
@@ -56,7 +46,7 @@ Host sca-jmp-level0 jmp0 jmp-level0 jump-level0 L0-sca-magic-jump
     Tag sca-jmp
 	User {{ remote_username }}
 {% if single_key_server %}
-	HostName {{ sca_key_servers[0].host }}
+	HostName {{ first_key_server.host }}
 {% endif %}
 	ForwardAgent no
 	#IdentityAgent $LOCAL_SSH_AUTH_SOCK
@@ -71,7 +61,7 @@ Host sca-jmp-level1 jmp1 jmp-level1 jump-level1 L1-sca-magic-jump
 	Tag sca-jmp
 	User {{ remote_username }}
 {% if single_key_server %}
-	HostName {{ sca_key_servers[0].host }}
+	HostName {{ first_key_server.host }}
 {% endif %}
 	Port 9901
 	#ForwardAgent $SCA_SSH_AUTH_SOCK
@@ -91,7 +81,7 @@ Host sca-jmp-level2 jmp2 jmp-level2 jump-level2 L2-sca-magic-jump
 	Tag sca-jmp
 	User {{ remote_username }}
 {% if single_key_server %}
-	HostName {{ sca_key_servers[0].host }}
+	HostName {{ first_key_server.host }}
 {% endif %}
 	Port 9902
 	#ForwardAgent $SCA_SSH_AUTH_SOCK
@@ -111,7 +101,7 @@ Host sca-jmp-level3 jmp3 jmp-level3 jump-level3 L3-sca-magic-jump
 	Tag sca-jmp
 	User {{ remote_username }}
 {% if single_key_server %}
-	HostName {{ sca_key_servers[0].host }}
+	HostName {{ first_key_server.host }}
 {% endif %}
 	Port 9903
 	#ForwardAgent $SCA_SSH_AUTH_SOCK
@@ -131,8 +121,8 @@ Host sca-jmp-level0 jmp0 jmp-level0 jump-level0 L0-sca-magic-jump
 	Tag sca-jmp
 	User {{ remote_username }}
 {% if single_key_server %}
-	HostName {{ sca_key_servers[0].host }}
-	Port {{ sca_key_servers[0].port }}
+	HostName {{ first_key_server.host }}
+	Port {{ first_key_server.port }}
 {% endif %}
 	ForwardAgent no
 	IdentityAgent {{ mux_auth_sock }}
@@ -160,7 +150,7 @@ Host mydev40 sca-mydev40 sca-mydev40_my sca-mydev40_local sca-mydev40_direct sca
 
 
 
-{% if sca_key_servers | length > 1 %}
+{% if multi_key_server %}
 # Multiple SCA key servers: the first one that accepts a TCP connection on its
 # port wins. Must follow the Host blocks above, which set the Tag. Port only
 # takes effect where no earlier block set one (sca-key, jump level 0).

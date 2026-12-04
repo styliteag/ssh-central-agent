@@ -37,7 +37,31 @@
   tasks:
   - name: Include Local Vars, overwriting defaults if the user has some
     include_vars: ./localvars.yml
-    when: "'./localvars.yml' is file" 
+    when: "'./localvars.yml' is file"
+  # Facts the templates use; mirrors sca/localvars.py:derive_facts, which the
+  # Python installer (python3 -m sca.install) uses instead of this playbook.
+  # sca_key_server: one entry or a list tried in order. Entry: host, host:port
+  # or [ipv6]:port; without a port, sca_key_server_port is used.
+  - name: Derive key server list
+    set_fact:
+      sca_key_servers: >-
+        {%- set ns = namespace(servers=[]) -%}
+        {%- for entry in ([sca_key_server] if sca_key_server is string else sca_key_server) -%}
+        {%- set e = entry | string -%}
+        {%- if (e.startswith('[') and ']:' in e) or e.count(':') == 1 -%}
+        {%- set host, port = e.rsplit(':', 1) -%}
+        {%- else -%}
+        {%- set host, port = e, sca_key_server_port -%}
+        {%- endif -%}
+        {%- set ns.servers = ns.servers + [{'host': host.strip('[]'), 'port': port}] -%}
+        {%- endfor -%}
+        {{ ns.servers }}
+  - name: Derive template flags
+    set_fact:
+      first_key_server: "{{ sca_key_servers[0] }}"
+      single_key_server: "{{ sca_key_servers | length == 1 }}"
+      multi_key_server: "{{ sca_key_servers | length > 1 }}"
+      use_my_ssh_key: "{{ my_ssh_key is defined and my_ssh_key != '~/.ssh/id_unused' }}"
   - name: Create Local sca (bash version)
     template:
       src: sca.sh.j2

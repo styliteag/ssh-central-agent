@@ -6,7 +6,7 @@ This repository contains the public SSH Central Agent (SCA) configuration. Host 
 
 ### Recommended Installation Location
 
-**Best practice:** Check out the repository in `~/.ssh/sca`. However, the playbook will adapt to any location - you can install it anywhere on your system.
+**Best practice:** Check out the repository in `~/.ssh/sca`. However, the installer will adapt to any location - you can install it anywhere on your system.
 
 ### Initialize the repositories
 
@@ -17,7 +17,7 @@ This repository contains the public SSH Central Agent (SCA) configuration. Host 
    # or git clone git@github.com:styliteag/ssh-central-agent.git ~/.ssh/sca
    cd ~/.ssh/sca
    
-   # Or any other location - playbook will adapt
+   # Or any other location - the installer will adapt
    # git clone <repository-url> /path/to/sca
    # cd /path/to/sca
    ```
@@ -53,12 +53,13 @@ This repository contains the public SSH Central Agent (SCA) configuration. Host 
    # Edit localvars.yml with your credentials and hostnames
    ```
 
-4. **Run the Ansible playbook:**
+4. **Run the installer:**
    ```bash
-   ansible-playbook playbook.yml
+   ./install.py --check --diff   # preview, writes nothing
+   ./install.py
    ```
    
-   The playbook automatically detects the installation location and adapts all paths accordingly.
+   (`ansible-playbook playbook.yml` still works as a fallback.) The installer automatically detects the installation location and adapts all paths accordingly.
 
 ### Directory Structure
 
@@ -91,7 +92,7 @@ After setup, your directory structure should look like this:
 └── ...
 ```
 
-**Note:** The playbook adapts to any installation location - the paths shown above are just examples.
+**Note:** The installer adapts to any installation location - the paths shown above are just examples.
 
 ## Updating
 
@@ -99,7 +100,7 @@ After setup, your directory structure should look like this:
 ```bash
 cd ~/.ssh/sca  # or wherever you installed it
 git pull
-ansible-playbook playbook.yml
+./install.py
 ```
 
 ### Update Private Hosts Repository
@@ -130,6 +131,6 @@ git submodule update --remote --merge hosts
   - A direct clone of a private repository
   - An empty directory (if you don't have access to the private repo yet)
 - Never copy the hosts directory - always use a symlink or git clone
-- The playbook automatically adapts to the installation location
+- The installer automatically adapts to the installation location
 - Both repositories can be updated independently
 - Recommended installation location is `~/.ssh/sca`, but any location works
