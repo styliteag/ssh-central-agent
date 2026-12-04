@@ -756,11 +756,12 @@ setup_python_multiplexer() {
         level_arg="--level $MY_LEVEL"
     fi
 
-    if [ "$REVERSE" == "1" ]; then
+    if [ "$REVERSE" == "1" ] && [ -S "$ORG_SSH_AUTH_SOCK" ]; then
         log_info "Reversing the order of the agents"
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
+        # Local agent first (primary), remote agent as --socket
         # shellcheck disable=SC1054,SC1009,SC1056,SC1072,SC1073
-        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_)"
+        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_)"
     else
         # Set SSH_AUTH_SOCK to remote agent (primary)
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK

@@ -885,7 +885,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
         summary_key = (total_count, default_count, alternate_count)
         if self.server.last_summary != summary_key:
             self.server.last_summary = summary_key
-            LOG.info("Agent: %d identities available (%d local, %d remote)", 
+            LOG.info("Agent: %d identities available (%d default, %d alternate)", 
                      total_count, default_count, alternate_count)
 
         return self._build_identities_answer(identities)
@@ -947,7 +947,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
                 # Log summary
                 default_count = agent_counts.get("default", 0)
                 alternate_count = agent_counts.get("alternate", 0)
-                LOG.info("Agent: %d identities available (%d local, %d remote)", 
+                LOG.info("Agent: %d identities available (%d default, %d alternate)", 
                          total_keys, default_count, alternate_count)
                 
                 # Mark all keys as logged so they don't appear again in first request

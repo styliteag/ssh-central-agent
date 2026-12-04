@@ -73,10 +73,29 @@ def _log_agent_keys(agent_socket: str) -> None:
         log_info(f"{color_value()}{line}{color_reset()}")
 
 
+def _forwarder_ended() -> bool:
+    """Check (and reap) the SSH agent forwarder this process started.
+
+    Reaping matters: the multiplexer watches the forwarder's PID, and a
+    defunct child still counts as running.
+    """
+    global _started_ssh_pid
+    if not _started_ssh_pid:
+        return False
+    try:
+        pid, _ = os.waitpid(_started_ssh_pid, os.WNOHANG)
+    except ChildProcessError:
+        pid = _started_ssh_pid  # already reaped
+    if pid == 0:
+        return False
+    _started_ssh_pid = None
+    return True
+
+
 def _sleep_unless_exiting(seconds: int) -> None:
-    """Sleep in short steps, so a Ctrl-C ends the wait loop without delay."""
+    """Sleep in short steps: a Ctrl-C or a dead forwarder ends the wait at once."""
     for _ in range(seconds):
-        if sca_exiting:
+        if sca_exiting or _forwarder_ended():
             return
         time.sleep(1)
 

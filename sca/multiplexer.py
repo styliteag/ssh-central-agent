@@ -93,22 +93,21 @@ def setup_python_multiplexer(
 
     # The Python multiplexer uses SSH_AUTH_SOCK as the primary agent and --socket as the alternate
     # We set SSH_AUTH_SOCK to the remote agent, and pass the local/temporary agent as --socket
-    env = os.environ.copy()
-
-    if reverse:
-        log_info("Reversing the order of the agents")
-        env["SSH_AUTH_SOCK"] = sca_ssh_auth_sock
-        primary_sock = sca_ssh_auth_sock
-        alternate_sock = org_ssh_auth_sock
-    else:
-        # Set SSH_AUTH_SOCK to remote agent (primary)
-        env["SSH_AUTH_SOCK"] = sca_ssh_auth_sock
-        primary_sock = sca_ssh_auth_sock
-        alternate_sock = org_ssh_auth_sock
+    # Remote agent first (primary), local/temporary agent second
+    primary_sock = sca_ssh_auth_sock
+    alternate_sock = org_ssh_auth_sock
 
     # Expand socket paths to absolute paths (sshagentmux.py needs absolute paths)
     from .platform_utils import expand_path
     from .socket_utils import verify_socket_working
+
+    if reverse:
+        # The primary agent must answer, so only a working local agent can lead
+        if verify_socket_working(org_ssh_auth_sock):
+            log_info("Reversing the order of the agents")
+            primary_sock, alternate_sock = org_ssh_auth_sock, sca_ssh_auth_sock
+        else:
+            log_warn("Cannot reverse the order of the agents: no working local agent")
     expanded_primary = str(expand_path(primary_sock))
     expanded_alternate = str(expand_path(alternate_sock))
 
@@ -119,9 +118,6 @@ def setup_python_multiplexer(
     if not verify_socket_working(expanded_alternate):
         log_warn(f"Alternate socket is not working: {expanded_alternate}")
         log_warn("sshagentmux.py may fail or hang. Continuing anyway...")
-
-    # Update environment with expanded paths
-    env["SSH_AUTH_SOCK"] = expanded_primary
 
     # Start the handler in a forked process (embedded module)
     log_debug(f"Primary socket: {expanded_primary}")
