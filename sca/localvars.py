@@ -103,6 +103,14 @@ def load_vars(repo_dir: Path) -> dict[str, Any]:
     return {**DEFAULTS, **overrides}
 
 
+def _check_port(port: Any, entry: str) -> Any:
+    """Return port unchanged if it is a TCP port number (1-65535)."""
+    text = str(port).strip()
+    if not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise LocalvarsError(f"sca_key_server entry {entry!r}: invalid port {text!r} (must be 1-65535)")
+    return port
+
+
 def parse_key_servers(value: Any, default_port: Any) -> list[dict[str, Any]]:
     """
     Split sca_key_server (one entry or a list) into host/port dicts.
@@ -120,7 +128,7 @@ def parse_key_servers(value: Any, default_port: Any) -> list[dict[str, Any]]:
             raise LocalvarsError(f"sca_key_server entry {text!r} has no port and sca_key_server_port is not set")
         else:
             host, port = text, default_port
-        servers.append({"host": host.strip("[]"), "port": port})
+        servers.append({"host": host.strip("[]"), "port": _check_port(port, text)})
     if not servers:
         raise LocalvarsError("sca_key_server is empty")
     return servers
