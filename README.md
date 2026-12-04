@@ -244,6 +244,11 @@ sca --key=remote -- -p9922 root@10.20.3.254 hostname  # Use -- for SSH options s
 sca --key=mux -- -p9922 user@host     # Connect using multiplexed agent with options
 ```
 
+When ssh or the subshell exits, sca stops the agent it started for that run.
+An agent that was already running is reused and left alone. `--keep` leaves a
+newly started agent running, so later `sca` calls reuse it without asking for
+the key again.
+
 **Subshell Mode:**
 ```bash
 sca -s                                 # Open subshell with MUX agent environment
@@ -257,6 +262,7 @@ sca -s                  # Open a subshell with the MUX agent environment set
 sca -e --key=local      # Output env vars for eval (use with eval \`sca -e --key=local\`)
 sca --wait              # Run in background and monitor connection, restart if needed
 sca --kill              # Kill all agents and connections, remove socket files
+sca --keep user@host    # Leave the agent running after ssh or the subshell exits
 sca -d                  # Enable debug mode (verbose output)
 sca -r                  # Reverse the order of agents when multiplexing
 sca -l 2                # Set security level (0-3, default: auto-detect)

@@ -82,6 +82,10 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 # Kill all agents and remote connections
 ./sca --kill
 
+# Leave the agent running after ssh or the subshell exits (default: a run
+# that started the agent stops it again on exit)
+./sca --keep <hostname>
+
 # Multiplexer is Python only (sshagentmux.py)
 ```
 

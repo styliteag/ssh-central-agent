@@ -781,12 +781,16 @@ start_subshell() {
     local)  sock="$ORG_SSH_AUTH_SOCK" ;;
     remote) sock="$SCA_SSH_AUTH_SOCK" ;;
   esac
+  # --keep: exec leaves the agent this run started running after the shell
+  # exits; otherwise the EXIT trap stops it
+  local run=""
+  [ "$KEEP" == "1" ] && run="exec"
   if [ -n "$sock" ]; then
     log_info "Starting subshell with the $KEY agent: $sock"
-    SSH_AUTH_SOCK="$sock" MUX_SSH_AUTH_SOCK="$sock" $SHELL
+    SSH_AUTH_SOCK="$sock" MUX_SSH_AUTH_SOCK="$sock" $run $SHELL
   else
     log_info "Starting subshell with MUX agent environment"
-    $SHELL
+    $run $SHELL
   fi
 }
 
@@ -815,8 +819,11 @@ execute_command_or_shell() {
     
   elif [ "$SSH_MODE" == "1" ]; then
     # SSH Mode: Direct SSH connection
-    # Disable cleanup trap since we're not starting any background processes
-    trap - EXIT INT TERM
+    # The EXIT trap stops the agent this run started once ssh exits;
+    # --keep leaves it running
+    if [ "$KEEP" == "1" ]; then
+      trap - EXIT INT TERM
+    fi
     # Select socket based on --key option (default: mux)
     if [ "$KEY" == "mux" ]; then
       SSH_SOCKET="$MUX_SSH_AUTH_SOCK"
@@ -1688,6 +1695,10 @@ parse_arguments() {
       SUBSHELL_MODE=1
       shift
       ;;
+    --keep)
+      KEEP=1
+      shift
+      ;;
     --kill)
       log_info "Killing all agents and remote connections..."
       kill_all_sca_processes
@@ -1777,7 +1788,7 @@ parse_arguments() {
       # Non-option argument - treat as SSH arguments (alias: "sca host" = "sca --ssh host")
       # ssh has no long options: "sca host --key=local" would fail with "unknown option -- -"
       case "${2:-}" in
-        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
+        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
           log_error "Option $2 must come before the host (everything after the host is passed to ssh)"
           exit 1
           ;;
@@ -1875,6 +1886,7 @@ ${B}Options:${R}
   ${C}--find${R} ${Y}HOSTNAME${R}       Find and display information about a specific host
   ${C}--add${R} ${Y}HOSTNAME${R}        Add a new host to the configuration
   ${C}--kill${R}                Kill all agents and remote connections
+  ${C}--keep${R}                Keep the agent running after ssh or the subshell exits
   ${C}--${R}                    End of options; remaining args passed to ssh
 
 ${B}Examples:${R}
@@ -1896,6 +1908,7 @@ HELPEOF
   ex $((N+7+1+8))      "$S ${C}--find${R} ${Y}myserver${R}"                       "Find host 'myserver'"              >&2
   ex $((N+7))          "$S ${C}--wait${R}"                                        "Background monitoring mode"        >&2
   ex $((N+7))          "$S ${C}--kill${R}"                                        "Clean up all agents"               >&2
+  ex $((N+7+1+9))      "$S ${C}--keep${R} ${Y}user@host${R}"                      "Leave the agent running after exit" >&2
 }
 
 # Parse arguments

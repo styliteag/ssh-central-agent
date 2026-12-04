@@ -6,6 +6,7 @@ import os
 import resource
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ from .connection import (
 )
 from .multiplexer import setup_python_multiplexer
 from .socket_utils import verify_socket_working, resolve_socket_path, list_agent_keys
-from .process import kill_if_exists, find_socket_owner_pid
+from .process import kill_if_exists, find_socket_owner_pid, kill_mux_for_socket
 from .config import patch_jump_aliases, read_patched_level
 from .logging_utils import (
     log_info, log_error, log_success, log_warn, log_debug,
@@ -45,6 +46,8 @@ temp_agent_sock: Optional[str] = None
 # Track which processes were started by this instance (for cleanup)
 _started_ssh_pid: Optional[int] = None
 _started_mux_pid: Optional[int] = None
+# Expanded remote agent and mux socket paths, for the cleanup after ssh or the subshell
+_agent_socks: tuple[str, str] = ("", "")
 
 
 def _is_own_socket(sock: str, sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> bool:
@@ -89,6 +92,8 @@ def _start_subshell(
     else:
         log_info("Starting subshell with MUX agent environment")
     shell = os.environ.get("SHELL", "/bin/sh")
+    if _stops_agent_on_exit():
+        sys.exit(_run_then_stop_agent([shell]))
     os.execv(shell, [shell])
 
 
@@ -282,6 +287,80 @@ def _create_symlink_if_needed(omux_socket: str, mux_ssh_auth_sock: str) -> None:
             log_debug(f"Could not create symlink: {e}")
 
 
+def _stops_agent_on_exit() -> bool:
+    """True when this run started the agent and --keep was not given."""
+    return os.environ.get("KEEP") != "1" and bool(_started_ssh_pid or _started_mux_pid)
+
+
+def _silence_stderr() -> None:
+    """Point stderr at /dev/null: the terminal is gone and writes would fail."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+
+
+def _stop_started_agent() -> None:
+    """Stop the forwarder, multiplexer and temporary agent this run started."""
+    sca_sock, mux_sock = _agent_socks
+    log_info("Stopping the SSH agent this sca started (--keep leaves it running)")
+    if _started_mux_pid:
+        # Finds the multiplexer through its socket and removes its temp socket
+        kill_mux_for_socket(mux_sock)
+    if _started_ssh_pid:
+        kill_if_exists(_started_ssh_pid, "SSH agent forwarder")
+    if temp_agent_pid:
+        cleanup_temp_agent(temp_agent_pid, temp_agent_sock or "")
+    for sock, started in ((mux_sock, _started_mux_pid), (sca_sock, _started_ssh_pid)):
+        path = Path(sock)
+        # is_symlink(): the mux socket is a symlink, dangling by now
+        if started and sock and (path.is_symlink() or path.exists()):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _run_then_stop_agent(cmd: list[str], env: Optional[Dict[str, str]] = None) -> int:
+    """Run cmd in the foreground, then stop the agent this run started.
+
+    sca waits for cmd instead of exec'ing it, so it can clean up afterwards.
+    Ctrl-C and Ctrl-\\ belong to cmd; a hangup (closed terminal) or SIGTERM
+    is passed on to it, and the cleanup runs once it has ended.
+
+    Returns:
+        cmd's exit code (128 + signal number if a signal ended it)
+    """
+    hung_up = False
+    try:
+        proc = subprocess.Popen(cmd, env=env)
+    except OSError as e:
+        log_error(f"Cannot start {cmd[0]}: {e}")
+        returncode = 1
+    else:
+        def _pass_on(signum: int, frame: Any) -> None:
+            nonlocal hung_up
+            if signum == signal.SIGHUP:
+                hung_up = True
+            proc.send_signal(signum)
+
+        # After Popen: the child must not inherit "ignore SIGINT"
+        for signum in (signal.SIGINT, signal.SIGQUIT):
+            signal.signal(signum, signal.SIG_IGN)
+        for signum in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(signum, _pass_on)
+        returncode = proc.wait()
+
+    if hung_up:
+        _silence_stderr()
+    try:
+        _stop_started_agent()
+    except OSError:
+        # The terminal went away during the cleanup: finish it without output
+        _silence_stderr()
+        _stop_started_agent()
+    return 128 - returncode if returncode < 0 else returncode
+
+
 def _execute_ssh_connection(
     ssh_cmd: list[str],
     expanded_socket: str,
@@ -313,6 +392,9 @@ def _execute_ssh_connection(
 
     if os.environ.get("DEBUG") == "1":
         log_debug(f"Environment SSH_AUTH_SOCK={env.get('SSH_AUTH_SOCK')}")
+
+    if _stops_agent_on_exit():
+        sys.exit(_run_then_stop_agent(ssh_cmd, env))
 
     sys.stderr.flush()
     sys.stdout.flush()
@@ -825,6 +907,7 @@ def use_existing_connection(
 def main():
     """Main entry point."""
     global sca_exiting, ssh_pid, mux_pid, temp_agent_pid, temp_agent_sock, _started_ssh_pid, _started_mux_pid
+    global _agent_socks
 
     # Set up signal handlers
     signal.signal(signal.SIGINT, cleanup_handler)
@@ -938,6 +1021,7 @@ def main():
     os.environ["SCA_USER"] = rusername
     os.environ["SCA_JUMPHOST"] = f"sca-jump-level{my_level}"
     os.environ["SCA_LEVEL"] = str(my_level)
+    _agent_socks = (os.environ["SCA_SSH_AUTH_SOCK"], os.environ["MUX_SSH_AUTH_SOCK"])
 
     logname = os.environ.get("LOGNAME", os.environ.get("USER", ""))
     log_success(f"Hello {rusername}({logname}) you are level {my_level} and using sca-jump-level{my_level}")

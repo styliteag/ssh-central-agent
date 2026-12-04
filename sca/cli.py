@@ -22,7 +22,7 @@ from .process import kill_all_sca_processes
 SHORT_FLAGS = "hvdrwes"
 LONG_FLAGS = {
     "--help", "--version", "--debug", "--reverse", "--wait", "--env",
-    "--shell", "--list", "--kill"
+    "--shell", "--list", "--kill", "--keep"
 }
 LONG_VALUE_OPTIONS = {"--level", "--key", "--find", "--add"}
 
@@ -337,6 +337,7 @@ def _print_help() -> None:
         f"  {C}--find{R} {Y}HOSTNAME{R}       Find and display information about a specific host",
         f"  {C}--add{R} {Y}HOSTNAME{R}        Add a new host to the configuration",
         f"  {C}--kill{R}                Kill all agents and remote connections",
+        f"  {C}--keep{R}                Keep the agent running after ssh or the subshell exits",
         f"  {C}--{R}                    End of options; remaining args passed to ssh",
         "",
         f"{B}Examples:{R}",
@@ -357,6 +358,7 @@ def _print_help() -> None:
         ex(n + 7 + 1 + 8,      f"{sca} {C}--find{R} {Y}myserver{R}",                              "Find host 'myserver'"),
         ex(n + 7,              f"{sca} {C}--wait{R}",                                             "Background monitoring mode"),
         ex(n + 7,              f"{sca} {C}--kill{R}",                                             "Clean up all agents"),
+        ex(n + 7 + 1 + 9,      f"{sca} {C}--keep{R} {Y}user@host{R}",                             "Leave the agent running after exit"),
     ]
     print("\n".join(lines), file=sys.stderr)
 
@@ -387,6 +389,7 @@ def cli_main() -> Optional[None]:
     parser.add_argument("--add", dest="add_hostname", type=str, help="Add a new host to the configuration")
     parser.add_argument("-s", "--shell", dest="subshell_mode", action="store_true", help="Open a subshell with the MUX agent environment set")
     parser.add_argument("--kill", dest="kill_flag", action="store_true", help="Kill all agents and remote connections")
+    parser.add_argument("--keep", action="store_true", help="Keep the agent running after ssh or the subshell exits")
 
     # sca options come first; the rest of the command line is for SSH
     sca_argv, ssh_args = split_argv(sys.argv[1:])
@@ -452,6 +455,8 @@ def cli_main() -> Optional[None]:
         os.environ["REVERSE"] = "1"
     if args.wait:
         os.environ["WAIT"] = "1"
+    if args.keep:
+        os.environ["KEEP"] = "1"
     if args.shell_mode:
         os.environ["SHELL_MODE"] = "1"
     if args.level is not None:
