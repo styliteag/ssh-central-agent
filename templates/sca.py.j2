@@ -45,5 +45,9 @@ sys.path.insert(0, playbook_dir)
 
 # The guard matters: the multiplexer child process imports this file again
 if __name__ == "__main__":
-    from sca.__main__ import main
-    main()
+    try:
+        from sca.__main__ import main
+        main()
+    except KeyboardInterrupt:
+        # Ctrl-C before main() installed its signal handler
+        sys.exit(130)

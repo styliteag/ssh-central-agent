@@ -951,4 +951,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        # Ctrl-C before main() installed its signal handler
+        sys.exit(130)

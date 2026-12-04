@@ -5,6 +5,7 @@ import contextlib
 import logging
 import multiprocessing
 import os
+import signal
 import sys
 from multiprocessing.connection import Connection
 from typing import Dict, Iterator, Optional
@@ -139,8 +140,15 @@ def setup_python_multiplexer(
     )
     # In -e mode the calling shell is not the place for the multiplexer log
     quiet = os.environ.get("SHELL_MODE") == "1" and os.environ.get("DEBUG") != "1"
-    with _detached_stdio(silence_stderr=quiet):
-        mux_process.start()
+    # The child inherits "ignore SIGINT": a Ctrl-C in the terminal while it
+    # still starts up (before it leaves our session) would otherwise end it
+    # with a KeyboardInterrupt traceback.
+    previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        with _detached_stdio(silence_stderr=quiet):
+            mux_process.start()
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
     ready_pipeout.close()
 
     timeout_seconds = 5
