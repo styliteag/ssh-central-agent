@@ -67,6 +67,7 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 # Open a subshell with MUX agent environment set
 ./sca -s
 ./sca --shell
+./sca --shell --key=local
 
 # List all configured hosts
 ./sca --list

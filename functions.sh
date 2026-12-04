@@ -770,6 +770,25 @@ setup_python_multiplexer() {
     log_info "Python multiplexer started (PID: $OMUX_SSH_AGENT_PID)"
 }
 
+# Start the user's shell on the agent chosen by --key
+# Inside a SCA subshell the shell integration sets SSH_AUTH_SOCK from
+# MUX_SSH_AUTH_SOCK, so both carry the chosen socket. Hosts that set
+# IdentityAgent in the SSH config (the SCA hosts) keep using the mux.
+start_subshell() {
+  local sock=""
+  case "$KEY" in
+    mux)    sock="$MUX_SSH_AUTH_SOCK" ;;
+    local)  sock="$ORG_SSH_AUTH_SOCK" ;;
+    remote) sock="$SCA_SSH_AUTH_SOCK" ;;
+  esac
+  if [ -n "$sock" ]; then
+    log_info "Subshell uses the $KEY agent: $sock"
+    SSH_AUTH_SOCK="$sock" MUX_SSH_AUTH_SOCK="$sock" $SHELL
+  else
+    $SHELL
+  fi
+}
+
 # Execute command or start shell
 execute_command_or_shell() {
   if [ "$SHELL_MODE" == "1" ]; then
@@ -914,7 +933,7 @@ execute_command_or_shell() {
   elif [ "$SUBSHELL_MODE" == "1" ]; then
     # Subshell Mode: Open a subshell with the MUX agent environment set
     log_info "Starting subshell with MUX agent environment"
-    $SHELL
+    start_subshell
 
   elif [ -n "$CMD" ]; then
     log_info "STARTING: $CMD"
@@ -962,7 +981,7 @@ execute_command_or_shell() {
   else
     # Default: Start Interactive Subshell
     log_info "Starting Subshell"
-    $SHELL
+    start_subshell
   fi
 }
 
@@ -1870,6 +1889,7 @@ HELPEOF
   echo >&2
   echo "  ${CM}# Subshell mode${R}" >&2
   ex $((N+3))          "$S ${C}-s${R}"                                            "Open subshell with MUX agent env"  >&2
+  ex $((N+8+1+11))     "$S ${C}--shell${R} ${C}--key=local${R}"                   "Subshell with local agent only"    >&2
   echo >&2
   echo "  ${CM}# Environment & management${R}" >&2
   ex $((6+N+16))       "eval \`$S ${C}-e${R} ${C}--key=local${R}\`"               "Set SSH_AUTH_SOCK in current shell" >&2

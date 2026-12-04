@@ -349,6 +349,7 @@ def _print_help() -> None:
         "",
         f"  {CM}# Subshell mode{R}",
         ex(n + 3,              f"{sca} {C}-s{R}",                                                 "Open subshell with MUX agent env"),
+        ex(n + 8 + 1 + 11,     f"{sca} {C}--shell{R} {C}--key=local{R}",                          "Subshell with local agent only"),
         "",
         f"  {CM}# Environment & management{R}",
         ex(6 + n + 16,         f"eval `{sca} {C}-e{R} {C}--key=local{R}`",                        "Set SSH_AUTH_SOCK in current shell"),

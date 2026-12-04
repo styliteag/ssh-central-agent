@@ -67,6 +67,29 @@ def _local_agent_socket(sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> str:
     return sock
 
 
+def _start_subshell(
+    mux_ssh_auth_sock: str,
+    ssh_auth_sock: str,
+    org_ssh_auth_sock: Optional[str]
+) -> None:
+    """Replace this process with the user's shell, on the agent chosen by --key.
+
+    Inside a SCA subshell the shell integration sets SSH_AUTH_SOCK from
+    MUX_SSH_AUTH_SOCK, so both carry the chosen socket. Hosts that set
+    IdentityAgent in the SSH config (the SCA hosts) keep using the mux.
+    """
+    key = os.environ.get("KEY")
+    if key:
+        sock = _select_socket_for_key(
+            key, str(expand_path(mux_ssh_auth_sock)), str(expand_path(ssh_auth_sock)), org_ssh_auth_sock
+        )
+        os.environ["SSH_AUTH_SOCK"] = sock
+        os.environ["MUX_SSH_AUTH_SOCK"] = sock
+        log_info(f"Subshell uses the {key} agent: {sock}")
+    shell = os.environ.get("SHELL", "/bin/sh")
+    os.execv(shell, [shell])
+
+
 def _log_agent_keys(agent_socket: str) -> None:
     """Log the keys of an agent socket."""
     for line in (list_agent_keys(agent_socket) or "").splitlines():
@@ -436,8 +459,7 @@ def execute_command_or_shell(
     elif subshell_mode:
         # Subshell Mode: Open a subshell with the MUX agent environment set
         log_info("Starting subshell with MUX agent environment")
-        shell = os.environ.get("SHELL", "/bin/sh")
-        os.execv(shell, [shell])
+        _start_subshell(mux_ssh_auth_sock, ssh_auth_sock, org_ssh_auth_sock)
 
     elif wait_mode:
         # Wait Mode: Monitor connection and restart if needed
@@ -483,8 +505,7 @@ def execute_command_or_shell(
     else:
         # Default: Start Interactive Subshell
         log_info("Starting Subshell")
-        shell = os.environ.get("SHELL", "/bin/sh")
-        os.execv(shell, [shell])
+        _start_subshell(mux_ssh_auth_sock, ssh_auth_sock, org_ssh_auth_sock)
 
 
 def setup_new_connection(
@@ -582,27 +603,28 @@ def setup_new_connection(
     expanded_sca_sock = str(expand_path(sca_ssh_auth_sock))
 
     if verify_socket_working(expanded_sca_sock):
-        log_info("Muxing the agents to one")
+        if local_agent_sock:
+            log_info("Muxing the agents to one")
+            try:
+                mux_result = setup_python_multiplexer(
+                    playbook_dir,
+                    expanded_sca_sock,
+                    local_agent_sock,
+                    reverse=reverse,
+                    watch_pid=ssh_pid
+                )
+                omux_socket = mux_result["socket"]
+                omux_pid = mux_result["pid"]
+            except Exception as e:
+                log_error(f"Failed to setup Python multiplexer: {e}")
+                sys.exit(1)
 
-        # Use local agent or dummy path
-        org_sock_for_mux = local_agent_sock if local_agent_sock else "/dev/null"
-
-        try:
-            mux_result = setup_python_multiplexer(
-                playbook_dir,
-                expanded_sca_sock,
-                org_sock_for_mux,
-                reverse=reverse,
-                watch_pid=ssh_pid
-            )
-            omux_socket = mux_result["socket"]
-            omux_pid = mux_result["pid"]
-        except Exception as e:
-            log_error(f"Failed to setup Python multiplexer: {e}")
-            sys.exit(1)
-
-        mux_pid = omux_pid
-        _started_mux_pid = omux_pid  # Track that we started this process
+            mux_pid = omux_pid
+            _started_mux_pid = omux_pid  # Track that we started this process
+        else:
+            # Nothing to multiplex (the multiplexer needs two agents):
+            # the mux socket path points straight at the remote agent
+            omux_socket = expanded_sca_sock
 
         # Create symlink if needed
         _create_symlink_if_needed(omux_socket, mux_ssh_auth_sock)

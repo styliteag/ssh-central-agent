@@ -207,7 +207,8 @@ python3 -m py_compile …            .venv/bin/ruff check …
 python3 -m sca --help | --version  python3 -m sca --list | --find <h>   (repo root)
 ssh -G <host>                      git status / diff / log
 ls -la ~/.ssh/scadev-*             grep '^Include' ~/.ssh/config
-pgrep -fl " ragent " ; pgrep -fl sshagentmux.py
+pgrep -fl " ragent "               (forwarder; pgrep -fl sshagentmux.py finds only the bash mux)
+python3 -c "from sca.process import find_socket_owner_pid as f; print(f('~/.ssh/scadev-mux.sock'))"   (embedded mux PID, repo root)
 SSH_AUTH_SOCK=<sock> ssh-add -l    (read-only agent probe)
 ```
 

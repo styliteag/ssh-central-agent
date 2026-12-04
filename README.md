@@ -211,11 +211,14 @@ Use `-s` or `--shell` to open a subshell with the MUX agent environment set, ins
 ```bash
 sca -s                               # Open subshell with MUX agent environment
 sca --shell                          # Same as above
+sca --shell --key=local              # Subshell with local agent only
 ```
+
+With `--key`, the subshell's `SSH_AUTH_SOCK` is the chosen agent. Hosts whose SSH config sets `IdentityAgent` (the SCA hosts and jump hosts) still use the multiplexed agent.
 
 ### Command Options
 
-**Key Selection** (`--key` applies to direct connections and to `-e`; the subshell always gets the multiplexed agent):
+**Key Selection** (`--key` applies to direct connections, to `-e` and to the subshell):
 ```bash
 sca --key=local user@host    # Local agent only
 sca --key=remote user@host   # Remote agent only
@@ -243,6 +246,7 @@ sca --key=mux -- -p9922 user@host     # Connect using multiplexed agent with opt
 ```bash
 sca -s                                 # Open subshell with MUX agent environment
 sca --shell                            # Same as above
+sca --shell --key=local                # Subshell with local agent only
 ```
 
 **Advanced Options:**
