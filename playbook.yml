@@ -35,6 +35,11 @@
     mux_auth_sock: ~/.ssh/scadev-mux.sock
     command_sca: sca
   tasks:
+  - name: DEPRECATED - use ./install.py instead of this playbook
+    debug:
+      msg: >-
+        playbook.yml is deprecated and will be removed. Run ./install.py
+        (preview with ./install.py --check --diff); it produces the same files.
   - name: Include Local Vars, overwriting defaults if the user has some
     include_vars: ./localvars.yml
     when: "'./localvars.yml' is file"
