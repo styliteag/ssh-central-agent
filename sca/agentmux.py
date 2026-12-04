@@ -697,8 +697,8 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
                         elif key_info.get("username") and key_info.get("hostname"):
                             user_info = f" ({key_info['username']}@{key_info['hostname']})"
 
-                        LOG.info("Sign: %s key from %s agent%s",
-                                 key_desc, agent_name, user_info)
+                        LOG.debug("Sign: %s key from %s agent%s",
+                                  key_desc, agent_name, user_info)
 
                         # Forward request to appropriate agent
                         response = agent.forward_request(request)
