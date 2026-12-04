@@ -279,7 +279,6 @@ Add to your `~/.zshrc` or `~/.bashrc`:
 ```bash
 # SCA-KEY subshell integration (SSH Central Agent)
 if [ -n "$SCA_SUBSHELL" ] ; then
-  echo "SCA_SUBSHELL: $SCA_SUBSHELL"
   PS1="$PS1($SCA_SUBSHELL) "
   if [ -n "$MUX_SSH_AUTH_SOCK" ] ; then
     export SSH_AUTH_SOCK=$MUX_SSH_AUTH_SOCK

@@ -60,7 +60,6 @@
       block: |
         # Handle sca Subshell for ssh-ssh-gateway
         if [ -n "$SCA_SUBSHELL" ] ; then
-          echo "SCA_SUBSHELL: $SCA_SUBSHELL"
           #PROMPT="($SCA_SUBSHELL)$PROMPT"
           #PROMPT="$PROMPT($SCA_SUBSHELL) "
           PS1="$PS1($SCA_SUBSHELL) "
@@ -84,7 +83,6 @@
       block: |
         # Handle sca Subshell for ssh-ssh-gateway
         if [ -n "$SCA_SUBSHELL" ] ; then
-          echo "SCA_SUBSHELL: $SCA_SUBSHELL"
           #PROMPT="($SCA_SUBSHELL)$PROMPT"
           #PROMPT="$PROMPT($SCA_SUBSHELL) "
           PS1="$PS1($SCA_SUBSHELL) "

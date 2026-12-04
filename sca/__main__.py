@@ -85,7 +85,9 @@ def _start_subshell(
         )
         os.environ["SSH_AUTH_SOCK"] = sock
         os.environ["MUX_SSH_AUTH_SOCK"] = sock
-        log_info(f"Subshell uses the {key} agent: {sock}")
+        log_info(f"Starting subshell with the {key} agent: {sock}")
+    else:
+        log_info("Starting subshell with MUX agent environment")
     shell = os.environ.get("SHELL", "/bin/sh")
     os.execv(shell, [shell])
 
@@ -458,7 +460,6 @@ def execute_command_or_shell(
 
     elif subshell_mode:
         # Subshell Mode: Open a subshell with the MUX agent environment set
-        log_info("Starting subshell with MUX agent environment")
         _start_subshell(mux_ssh_auth_sock, ssh_auth_sock, org_ssh_auth_sock)
 
     elif wait_mode:
@@ -504,7 +505,6 @@ def execute_command_or_shell(
 
     else:
         # Default: Start Interactive Subshell
-        log_info("Starting Subshell")
         _start_subshell(mux_ssh_auth_sock, ssh_auth_sock, org_ssh_auth_sock)
 
 

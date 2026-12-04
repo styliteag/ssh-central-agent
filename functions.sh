@@ -782,9 +782,10 @@ start_subshell() {
     remote) sock="$SCA_SSH_AUTH_SOCK" ;;
   esac
   if [ -n "$sock" ]; then
-    log_info "Subshell uses the $KEY agent: $sock"
+    log_info "Starting subshell with the $KEY agent: $sock"
     SSH_AUTH_SOCK="$sock" MUX_SSH_AUTH_SOCK="$sock" $SHELL
   else
+    log_info "Starting subshell with MUX agent environment"
     $SHELL
   fi
 }
@@ -932,7 +933,6 @@ execute_command_or_shell() {
     
   elif [ "$SUBSHELL_MODE" == "1" ]; then
     # Subshell Mode: Open a subshell with the MUX agent environment set
-    log_info "Starting subshell with MUX agent environment"
     start_subshell
 
   elif [ -n "$CMD" ]; then
@@ -980,7 +980,6 @@ execute_command_or_shell() {
     
   else
     # Default: Start Interactive Subshell
-    log_info "Starting Subshell"
     start_subshell
   fi
 }
