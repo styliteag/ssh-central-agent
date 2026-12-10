@@ -27,6 +27,8 @@ Match tagged sca-host
 	# Common Settings for All hosts tagged with "sca-host"
     KbdInteractiveAuthentication no
     TCPKeepAlive yes
+    # Per-user herdr-core (hc) session on shared accounts; server needs "AcceptEnv HC_SESSION"
+    SetEnv HC_SESSION={{ remote_username }}
 	#IdentityAgent {{ sca_auth_sock }}
 	#ForwardAgent {{ sca_auth_sock }}
 	IdentityAgent {{ mux_auth_sock }}
