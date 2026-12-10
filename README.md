@@ -261,6 +261,7 @@ sca --shell --key=local                # Subshell with local agent only
 sca -s                  # Open a subshell with the MUX agent environment set
 sca -e --key=local      # Output env vars for eval (use with eval \`sca -e --key=local\`)
 sca --wait              # Run in background and monitor connection, restart if needed
+sca --wait --retry      # Same, but a failed setup or restart waits and tries again
 sca --kill              # Kill all agents and connections, remove socket files
 sca --keep user@host    # Leave the agent running after ssh or the subshell exits
 sca -d                  # Enable debug mode (verbose output)

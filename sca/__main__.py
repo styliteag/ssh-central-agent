@@ -35,6 +35,9 @@ from .platform_utils import expand_path
 # Constants
 MAX_LEVEL = 99
 CHECK_SECONDS = 30
+# --retry: seconds before the first retry, doubled up to the maximum
+RETRY_FIRST_DELAY = 5
+RETRY_MAX_DELAY = 60
 
 # Global state
 sca_exiting = False
@@ -48,6 +51,12 @@ _started_ssh_pid: Optional[int] = None
 _started_mux_pid: Optional[int] = None
 # Expanded remote agent and mux socket paths, for the cleanup after ssh or the subshell
 _agent_socks: tuple[str, str] = ("", "")
+# Set once the agent is up: from then on a failure is not a setup failure (--retry)
+_setup_done = False
+
+
+class _RestartRequested(Exception):
+    """The --wait loop lost the agent and --retry is on: start over in main()."""
 
 
 def _is_own_socket(sock: str, sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> bool:
@@ -577,6 +586,9 @@ def execute_command_or_shell(
                 # Restart by re-running main
                 os.environ.pop("SCA_SUBSHELL", None)
                 os.environ["SSH_AUTH_SOCK"] = org_ssh_auth_sock
+                if os.environ.get("RETRY") == "1":
+                    # main() loops: no deeper recursion with every restart
+                    raise _RestartRequested
                 # Re-import and call main
                 main()
                 sys.exit(255)
@@ -904,10 +916,54 @@ def use_existing_connection(
     }
 
 
-def main():
-    """Main entry point."""
+def _stop_failed_attempt() -> None:
+    """Stop what a failed setup started, so the next attempt starts clean."""
+    global _started_ssh_pid, _started_mux_pid, temp_agent_pid, temp_agent_sock
+    if _started_mux_pid:
+        kill_if_exists(_started_mux_pid, "SSH agent multiplexer")
+    if _started_ssh_pid:
+        kill_if_exists(_started_ssh_pid, "SSH agent forwarder")
+    if temp_agent_pid:
+        cleanup_temp_agent(temp_agent_pid, temp_agent_sock or "")
+    _started_ssh_pid = _started_mux_pid = temp_agent_pid = None
+    temp_agent_sock = None
+
+
+def main() -> None:
+    """Main entry point.
+
+    With --retry a failed setup does not end sca: it waits and starts over,
+    the wait doubling from RETRY_FIRST_DELAY up to RETRY_MAX_DELAY. Only the
+    setup is retried, never the exit code of ssh or the subshell.
+    """
+    org_env_sock = os.environ.get("SSH_AUTH_SOCK")
+    delay = RETRY_FIRST_DELAY
+    while True:
+        try:
+            _main_once()
+            return
+        except _RestartRequested:
+            delay = RETRY_FIRST_DELAY
+            continue
+        except SystemExit as e:
+            retry = os.environ.get("RETRY") == "1" and e.code not in (0, None)
+            if not retry or _setup_done or sca_exiting:
+                raise
+        _stop_failed_attempt()
+        if org_env_sock is not None:
+            os.environ["SSH_AUTH_SOCK"] = org_env_sock
+        log_warn(f"Setup failed, retrying in {delay}s (Ctrl-C stops)")
+        _sleep_unless_exiting(delay)
+        if sca_exiting:
+            sys.exit(130)
+        delay = min(delay * 2, RETRY_MAX_DELAY)
+
+
+def _main_once() -> None:
+    """Set up or reuse the agent once, then run the chosen mode."""
     global sca_exiting, ssh_pid, mux_pid, temp_agent_pid, temp_agent_sock, _started_ssh_pid, _started_mux_pid
-    global _agent_socks
+    global _agent_socks, _setup_done
+    _setup_done = False
 
     # Set up signal handlers
     signal.signal(signal.SIGINT, cleanup_handler)
@@ -1026,6 +1082,7 @@ def main():
     logname = os.environ.get("LOGNAME", os.environ.get("USER", ""))
     log_success(f"Hello {rusername}({logname}) you are level {my_level} and using sca-jump-level{my_level}")
 
+    _setup_done = True
     # Execute command or start shell
     execute_command_or_shell(
         playbook_dir, ssh_config_file,

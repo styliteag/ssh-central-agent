@@ -1699,6 +1699,10 @@ parse_arguments() {
       KEEP=1
       shift
       ;;
+    --retry)
+      RETRY=1
+      shift
+      ;;
     --kill)
       log_info "Killing all agents and remote connections..."
       kill_all_sca_processes
@@ -1788,7 +1792,7 @@ parse_arguments() {
       # Non-option argument - treat as SSH arguments (alias: "sca host" = "sca --ssh host")
       # ssh has no long options: "sca host --key=local" would fail with "unknown option -- -"
       case "${2:-}" in
-        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
+        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--retry|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
           log_error "Option $2 must come before the host (everything after the host is passed to ssh)"
           exit 1
           ;;
@@ -1887,6 +1891,7 @@ ${B}Options:${R}
   ${C}--add${R} ${Y}HOSTNAME${R}        Add a new host to the configuration
   ${C}--kill${R}                Kill all agents and remote connections
   ${C}--keep${R}                Keep the agent running after ssh or the subshell exits
+  ${C}--retry${R}               On a failed setup wait and try again (5s, doubling to 60s)
   ${C}--${R}                    End of options; remaining args passed to ssh
 
 ${B}Examples:${R}
@@ -1907,6 +1912,7 @@ HELPEOF
   ex $((N+7))          "$S ${C}--list${R}"                                        "List all configured hosts"         >&2
   ex $((N+7+1+8))      "$S ${C}--find${R} ${Y}myserver${R}"                       "Find host 'myserver'"              >&2
   ex $((N+7))          "$S ${C}--wait${R}"                                        "Background monitoring mode"        >&2
+  ex $((N+7+1+7))      "$S ${C}--wait${R} ${C}--retry${R}"                         "Monitor, never give up on failures" >&2
   ex $((N+7))          "$S ${C}--kill${R}"                                        "Clean up all agents"               >&2
   ex $((N+7+1+9))      "$S ${C}--keep${R} ${Y}user@host${R}"                      "Leave the agent running after exit" >&2
 }
@@ -1921,7 +1927,30 @@ parse_arguments "$@"
 
 # Set up exit trap for cleanup
 SCA_EXITING=false
-trap cleanup EXIT INT TERM
+SCA_INTERRUPTED=false
+SCA_SETUP_DONE=0
+
+# Clean up; with --retry a failed setup waits and starts over (Ctrl-C stops it).
+# Only the setup is retried, never the exit code of ssh or the subshell.
+on_exit() {
+  local status=$?
+  cleanup
+  if [ "$RETRY" != "1" ] || [ "$status" -eq 0 ] || [ "$SCA_SETUP_DONE" == "1" ] || [ "$SCA_INTERRUPTED" == "true" ]; then
+    return
+  fi
+  local delay=${SCA_RETRY_DELAY:-5}
+  log_warn "Setup failed, retrying in ${delay}s (Ctrl-C stops)"
+  sleep "$delay"
+  if [ "$SCA_INTERRUPTED" == "true" ]; then
+    exit 130
+  fi
+  export SCA_RETRY_DELAY=$(( delay * 2 > 60 ? 60 : delay * 2 ))
+  export SCA_SUBSHELL=
+  export SSH_AUTH_SOCK=$ORG_SSH_AUTH_SOCK
+  exec $SCA_SCRIPT $ORG_ARGS
+}
+trap on_exit EXIT
+trap 'SCA_INTERRUPTED=true; cleanup' INT TERM
 
 # Check for existing connections first
 check_existing_connections
@@ -1955,6 +1984,8 @@ export SCA_LEVEL=$MY_LEVEL
 
 log_success "Hello $RUSERNAME($LOGNAME) you are level $SCA_LEVEL and using $SCA_JUMPHOST"
 
+SCA_SETUP_DONE=1
+unset SCA_RETRY_DELAY
 execute_command_or_shell
 
 #==============================================================================

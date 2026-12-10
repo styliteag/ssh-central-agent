@@ -79,6 +79,10 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 # Start and wait for connection (useful for background agents)
 ./sca --wait
 
+# Same, but never give up: a failed setup or restart waits (5s, doubling to
+# 60s) and tries again; only the setup is retried, never ssh's exit code
+./sca --wait --retry
+
 # Kill all agents and remote connections
 ./sca --kill
 
