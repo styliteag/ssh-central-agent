@@ -54,7 +54,7 @@ directly — they are generated and will be overwritten.
 ## Class B/C: Template or localvars change (playbook required)
 
 1. **Edit the template**, preserving contract strings: every
-   `L<n>-sca-magic-jump` alias, `SendEnv STY_*`, `SetEnv STY_LOCALUSER`,
+   `L<n>-sca-magic-jump` alias, `SendEnv SCA_LEVEL SCA_NOLEVEL`, `SetEnv SCA_LOCALUSER`,
    `Tag sca-jmp`/`sca-key` lines. `patch_jump_aliases()` in `sca/config.py`
    regex-targets `-sca-magic-jump` — if it's gone, level aliasing silently
    dies.

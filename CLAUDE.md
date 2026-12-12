@@ -120,11 +120,12 @@ Added (follow these too):
    SSH sessions. *Rule: diagnosis is read-only; every kill/delete needs
    explicit user consent in this conversation.*
 
-6. **The magic-marker rename.** You "clean up" `L1-sca-magic-jump`, `STY_*`,
+6. **The magic-marker rename.** You "clean up" `L1-sca-magic-jump`, `SCA_*` env names,
    the `ragent` command word, `/home/<user>/yubikey-agent.sock`, or the
    `sca-host`/`File-*` tags. Each is a wire contract:
    `config.py:patch_jump_aliases()` regex-matches `-sca-magic-jump`; the
-   backend still reads `STY_*` (see commit 504c4d9); process cleanup pattern-
+   sca-key backend reads `SCA_LEVEL`/`SCA_NOLEVEL` (only `SCA_*` since
+   2026-12-12; `STY_*` is gone); process cleanup pattern-
    matches `" ragent "`. *Rule: treat these strings as API — grep all
    consumers (`sca/`, `functions.sh`, `templates/`) before touching, and
    escalate first.*
@@ -180,7 +181,7 @@ Added (follow these too):
 
 **Template / config change**:
 - [ ] Edit landed in `templates/*.j2` (not in a generated file)
-- [ ] All `-sca-magic-jump` markers and `STY_*` lines preserved unless explicitly changing them
+- [ ] All `-sca-magic-jump` markers and `SCA_*` env lines preserved unless explicitly changing them
 - [ ] Template stays inside the `sca/template.py` subset; new derived values added to both `localvars.py:derive_facts` and the `set_fact` tasks in `playbook.yml`
 - [ ] User informed that `python3 -m sca.install` must run; `--check --diff` output shown first if run at all
 - [ ] After regeneration: `ssh -G sca-key` and one `ssh -G <real host>` show expected `user`/`hostname`/`port`/`identityagent`
@@ -228,7 +229,7 @@ source files the user's request clearly covers, or it is reversible with
 
 Ask first (one concrete question, then act) when any of these is true:
 1. The next command is in the consent list above.
-2. The change touches a contract string: `STY_*`, `-sca-magic-jump`,
+2. The change touches a contract string: `-sca-magic-jump`,
    `" ragent "`, `yubikey-agent.sock`, `scadev-agent.sock`/`scadev-mux.sock`
    defaults, tag names, `SCA_*`/`MUX_*`/`ORG_*` env names.
 3. You would edit `functions.sh` for something the user only asked about the
