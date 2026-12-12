@@ -1,0 +1,809 @@
+#!/usr/bin/python3 -I
+"""
+sca-manage: users, keys, groups and jump hosts of an SCA key server from one file.
+
+The desired state lives in a TOML file (default /etc/sca/manage.toml, keep it in a
+private git repository). Editing commands change only that file; `check`/`diff`
+compare it with the live state and `apply` makes the live state match.
+
+Nodes: the key server itself (local) and every [hosts.<name>] (over ssh as root).
+Each node gets a small JSON description of its desired state; this same script
+runs there (`python3 - --node <payload>`, script on stdin) and reports or makes
+the changes. Python 3.8+ on the nodes, stdlib only.
+
+See sca-server/README.md, section "sca-manage".
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import datetime
+import difflib
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+CONFIG = os.environ.get("SCA_MANAGE_CONFIG", "/etc/sca/manage.toml")
+BACKUP_ROOT = "/root/backup/sca-manage"
+NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+KEY_RE = re.compile(r"^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( .*)?$")
+MANAGED_HEADER = "# Managed by sca-manage. Local changes are overwritten.\n"
+PRINCIPALS_COMMAND = r"""#!/bin/sh
+# Managed by sca-manage. sshd AuthorizedPrincipalsCommand: $1 = account (%u), $2 = certificate key ID (%i).
+# Prints the account's principals only if the key ID belongs to that account ("<account>@...").
+case "$1" in ""|*[!a-z0-9_-]*) exit 0 ;; esac
+case "$2" in "$1@"*) ;; *) exit 0 ;; esac
+f="/etc/ssh/sca-principals/$1"
+[ -f "$f" ] && cat "$f"
+exit 0
+"""
+SETTINGS_DEFAULTS = {
+    "levels": 3,
+    "principals_file": "/etc/sca-ca/principals.conf",
+    "ca_public_key": "/etc/sca-ca/ca.pub",
+    "shell": "/bin/bash",
+    "jump_port": 9922,
+    "jump_sources": ["127.0.0.1"],  # addresses allowed to reach the jump hosts (key server)
+}
+
+
+class Error(Exception):
+    pass
+
+
+# ───────────────────────────── node side (runs on every node) ─────────────────────────────
+
+def _run(cmd: list[str], check: bool = True, **kw) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False, **kw)
+    if check and r.returncode != 0:
+        raise Error(f"{' '.join(cmd)}: {r.stdout.strip()}")
+    return r
+
+
+def _key_label(line: str) -> str:
+    parts = line.split(None, 2)
+    return f"{parts[0]} …{parts[1][-8:]} {parts[2] if len(parts) > 2 else ''}".rstrip()
+
+
+class Node:
+    """Compares (and with apply=True, makes) the live state against a desired-state dict."""
+
+    def __init__(self, desired: dict, apply: bool):
+        self.d = desired
+        self.apply = apply
+        self.changes: list[dict] = []
+        self.ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.changed_paths: set[str] = set()
+
+    def change(self, what: str, detail: str = "") -> None:
+        self.changes.append({"what": what, "detail": detail})
+
+    def backup(self, path: str) -> None:
+        if os.path.lexists(path):
+            dest = os.path.join(BACKUP_ROOT, self.ts, path.lstrip("/"))
+            os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+            shutil.copy2(path, dest, follow_symlinks=False)
+
+    # files ------------------------------------------------------------------------------
+    def file(self, path: str, content: str | None, mode: int = 0o644, owner: str = "root",
+             label: str = "", keys: bool = False) -> None:
+        old = None
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                old = f.read()
+        if content is None:
+            if old is not None:
+                self.change(f"remove {label or path}")
+                if self.apply:
+                    self.backup(path)
+                    os.unlink(path)
+                    self.changed_paths.add(path)
+            return
+        pw = pwd.getpwnam(owner)
+        if old == content:
+            st = os.stat(path)
+            if (st.st_mode & 0o7777) != mode or st.st_uid != pw.pw_uid:
+                self.change(f"fix mode/owner {label or path}")
+                if self.apply:
+                    os.chmod(path, mode)
+                    os.chown(path, pw.pw_uid, pw.pw_gid)
+            return
+        if keys:
+            o = {ln for ln in (old or "").splitlines() if ln and not ln.startswith("#")}
+            n = {ln for ln in content.splitlines() if ln and not ln.startswith("#")}
+            detail = "\n".join([f"+ {_key_label(k)}" for k in sorted(n - o)] + [f"- {_key_label(k)}" for k in sorted(o - n)])
+            if not detail:
+                detail = "same keys, managed header added"
+        else:
+            detail = "".join(difflib.unified_diff((old or "").splitlines(True), content.splitlines(True),
+                                                  "live", "desired", n=1))
+        self.change(f"{'write' if old is None else 'update'} {label or path}", detail)
+        if self.apply:
+            self.backup(path)
+            d = os.path.dirname(path)
+            os.makedirs(d, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".sca-manage.")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.chmod(tmp, mode)
+            os.chown(tmp, pw.pw_uid, pw.pw_gid)
+            os.replace(tmp, path)
+            self.changed_paths.add(path)
+
+    def exclusive_dir(self, directory: str, keep: set[str]) -> None:
+        if not os.path.isdir(directory):
+            return
+        for name in sorted(os.listdir(directory)):
+            if name not in keep and not name.startswith("."):
+                self.file(os.path.join(directory, name), None)
+
+    # packages ---------------------------------------------------------------------------
+    def packages(self, names: list[str]) -> None:
+        missing = [p for p in names if _run(["dpkg-query", "-W", "-f=${Status}", p], check=False).stdout
+                   != "install ok installed"]
+        if missing:
+            self.change(f"install packages {' '.join(missing)}")
+            if self.apply:
+                env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+                _run(["apt-get", "update", "-q"], env=env)
+                _run(["apt-get", "install", "-y", "-q", *missing], env=env)
+
+    # users and groups -------------------------------------------------------------------
+    def users(self) -> None:
+        shell = self.d.get("shell", "/bin/bash")
+        for name, u in sorted(self.d.get("users", {}).items()):
+            try:
+                pw = pwd.getpwnam(name)
+            except KeyError:
+                self.change(f"create user {name}")
+                if self.apply:
+                    _run(["useradd", "--create-home", "--shell", shell, "--comment", u.get("fullname", ""), name])
+                    pw = pwd.getpwnam(name)
+                else:
+                    continue
+            if pw.pw_uid < 1000:
+                raise Error(f"refusing to manage system account {name}")
+            if pw.pw_shell != shell:
+                self.change(f"user {name}: shell {pw.pw_shell} → {shell}")
+                if self.apply:
+                    _run(["usermod", "--shell", shell, name])
+            if u.get("fullname") is not None and pw.pw_gecos.split(",")[0] != u["fullname"]:
+                self.change(f"user {name}: name '{pw.pw_gecos}' → '{u['fullname']}'")
+                if self.apply:
+                    _run(["usermod", "--comment", u["fullname"], name])
+            if "keys" in u:
+                ssh_dir = os.path.join(pw.pw_dir, ".ssh")
+                ak = os.path.join(ssh_dir, "authorized_keys")
+                if u["keys"]:
+                    if self.apply and not os.path.isdir(ssh_dir):
+                        os.makedirs(ssh_dir, mode=0o700)
+                        os.chown(ssh_dir, pw.pw_uid, pw.pw_gid)
+                    self.file(ak, MANAGED_HEADER + "".join(k + "\n" for k in u["keys"]), 0o600, name,
+                              f"keys of {name}", keys=True)
+                else:
+                    self.file(ak, None, label=f"keys of {name}")
+        for name in sorted(self.d.get("absent_users", [])):
+            try:
+                pw = pwd.getpwnam(name)
+            except KeyError:
+                continue
+            if pw.pw_uid < 1000:
+                raise Error(f"refusing to remove system account {name}")
+            self.change(f"remove user {name} (home {pw.pw_dir} archived)")
+            if self.apply:
+                os.makedirs(os.path.join(BACKUP_ROOT, self.ts), mode=0o700, exist_ok=True)
+                if os.path.isdir(pw.pw_dir):
+                    _run(["tar", "czf", os.path.join(BACKUP_ROOT, self.ts, f"home-{name}.tgz"), pw.pw_dir])
+                _run(["pkill", "-KILL", "-u", name], check=False)
+                for f in ("/etc/sudoers.d/90-cloud-init-users",):
+                    self._drop_sudoers_line(f, name)
+                _run(["userdel", "--remove", name])
+
+    def _drop_sudoers_line(self, path: str, user: str) -> None:
+        if not os.path.isfile(path):
+            return
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+        keep = [ln for ln in lines if not ln.split() or ln.split()[0] != user]
+        if keep != lines:
+            self.backup(path)
+            body = "".join(keep)
+            if any(ln.strip() and not ln.startswith("#") for ln in keep):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(body)
+            else:
+                os.unlink(path)
+
+    def groups(self) -> None:
+        for name, members in sorted(self.d.get("groups", {}).items()):
+            try:
+                g = grp.getgrnam(name)
+            except KeyError:
+                self.change(f"create group {name}")
+                if self.apply:
+                    _run(["groupadd", name])
+                    g = grp.getgrnam(name)
+                else:
+                    if members:
+                        self.change(f"group {name}: members {', '.join(sorted(members))}")
+                    continue
+            live = set(g.gr_mem)
+            want = set(members) & {p.pw_name for p in pwd.getpwall()} if self.apply else set(members)
+            if live != want:
+                plus, minus = sorted(want - live), sorted(live - want)
+                self.change(f"group {name}: " + " ".join([f"+{m}" for m in plus] + [f"-{m}" for m in minus]))
+                if self.apply:
+                    _run(["gpasswd", "-M", ",".join(sorted(want)), name])
+
+    def unmanaged(self) -> None:
+        known = set(self.d.get("users", {})) | set(self.d.get("absent_users", []))
+        for p in pwd.getpwall():
+            if 1000 <= p.pw_uid < 60000 and p.pw_name not in known:
+                self.changes.append({"what": f"note: unmanaged account {p.pw_name} (uid {p.pw_uid})", "detail": "",
+                                     "info": True})
+
+    # hooks ------------------------------------------------------------------------------
+    def hooks(self) -> None:
+        for h in self.d.get("hooks", []):
+            if not any(p == h["path"] or p.startswith(h["path"].rstrip("/") + "/") for p in self.changed_paths):
+                continue
+            for cmd in h.get("validate", []):
+                r = _run(cmd, check=False)
+                if r.returncode != 0:
+                    raise Error(f"validation failed ({' '.join(cmd)}): {r.stdout.strip()} — files were "
+                                f"written, backup in {BACKUP_ROOT}/{self.ts}")
+            for cmd in h.get("run", []):
+                _run(cmd)
+                self.change(f"ran {' '.join(cmd)}")
+
+    def run(self) -> dict:
+        self.packages(self.d.get("packages", []))
+        self.groups()
+        self.users()
+        self.groups()  # members that were just created
+        for f in self.d.get("files", []):
+            self.file(f["path"], f.get("content"), int(f.get("mode", "0644"), 8), f.get("owner", "root"))
+        for directory, keep in self.d.get("exclusive_dirs", {}).items():
+            if self.apply:
+                os.makedirs(directory, exist_ok=True)
+            self.exclusive_dir(directory, set(keep))
+        if self.apply:
+            self.hooks()
+        self.unmanaged()
+        info = {"hostname": os.uname().nodename,
+                "reboot_required": os.path.exists("/var/run/reboot-required")}
+        return {"changes": self.changes, "info": info}
+
+
+def node_main(payload: str) -> int:
+    req = json.loads(base64.b64decode(payload).decode())
+    try:
+        if req.get("expect_hostname") and os.uname().nodename != req["expect_hostname"]:
+            raise Error(f"hostname is {os.uname().nodename}, expected {req['expect_hostname']}")
+        out = Node(req["desired"], req["apply"]).run()
+    except Error as e:
+        out = {"error": str(e)}
+    print(json.dumps(out))
+    return 0
+
+
+# ───────────────────────────── controller side (key server) ─────────────────────────────
+
+def load(path: str = CONFIG) -> dict:
+    import tomllib
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        cfg = {}
+    except tomllib.TOMLDecodeError as e:
+        raise Error(f"{path}: {e}") from e
+    s = dict(SETTINGS_DEFAULTS)
+    s.update(cfg.get("settings", {}))
+    cfg["settings"] = s
+    for k in ("users", "groups", "hosts"):
+        cfg.setdefault(k, {})
+    cfg.setdefault("removed_users", [])
+    return cfg
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        if not v:
+            return "[]"
+        if all(isinstance(x, str) for x in v) and sum(len(x) for x in v) > 60:
+            return "[\n" + "".join(f"  {_toml_value(x)},\n" for x in v) + "]"
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    raise Error(f"cannot write value {v!r}")
+
+
+def save(cfg: dict, path: str = CONFIG) -> None:
+    out = ["# sca-manage desired state. Edit with sca-manage or by hand; then: sca-manage diff / apply\n"]
+
+    def table(name: str, d: dict) -> None:
+        out.append(f"\n[{name}]\n")
+        out.extend(f"{k} = {_toml_value(v)}\n" for k, v in d.items() if v is not None)
+
+    # top-level keys must come before the first table
+    out.append(f"\nremoved_users = {_toml_value(sorted(cfg['removed_users']))}\n")
+    settings = {k: v for k, v in cfg["settings"].items() if SETTINGS_DEFAULTS.get(k) != v}
+    if settings:
+        table("settings", settings)
+    for kind in ("groups", "users", "hosts"):
+        for name in sorted(cfg[kind]):
+            table(f"{kind}.{name}", cfg[kind][name])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".manage.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(out))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def validate(cfg: dict) -> list[str]:
+    errors = []
+    levels = cfg["settings"]["levels"]
+    for name in cfg["groups"]:
+        if not NAME_RE.match(name) or name.startswith("level-"):
+            errors.append(f"group {name}: invalid name (level-N groups are implicit)")
+    for name, u in cfg["users"].items():
+        if not NAME_RE.match(name):
+            errors.append(f"user {name}: invalid name")
+        if not isinstance(u.get("level", 0), int) or not 0 <= u.get("level", 0) <= levels:
+            errors.append(f"user {name}: level must be 0..{levels}")
+        for g in u.get("groups", []):
+            if g not in cfg["groups"]:
+                errors.append(f"user {name}: unknown group {g}")
+        seen = set()
+        for k in u.get("keys", []):
+            if not KEY_RE.match(k):
+                errors.append(f"user {name}: not a public key: {k[:40]}…")
+                continue
+            blob = k.split()[1]
+            if blob in seen:
+                errors.append(f"user {name}: duplicate key {_key_label(k)}")
+            seen.add(blob)
+            r = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input=k, capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                errors.append(f"user {name}: unreadable key {_key_label(k)}")
+            elif k.startswith("ssh-rsa") and int(r.stdout.split()[0]) < 2048:
+                errors.append(f"user {name}: RSA key below 2048 bits {_key_label(k)}")
+        if name in cfg["removed_users"]:
+            errors.append(f"user {name}: also listed in removed_users")
+    for name, h in cfg["hosts"].items():
+        if not h.get("address"):
+            errors.append(f"host {name}: address missing")
+        for g in h.get("groups", []):
+            m = re.match(r"^level-(\d+)$", g)
+            if (m and not 1 <= int(m.group(1)) <= levels) or (not m and g not in cfg["groups"]):
+                errors.append(f"host {name}: unknown group {g}")
+    return errors
+
+
+def principals(cfg: dict, user: str) -> list[str]:
+    u = cfg["users"][user]
+    return [f"level-{n}" for n in range(1, u.get("level", 0) + 1)] + sorted(u.get("groups", []))
+
+
+def all_groups(cfg: dict) -> list[str]:
+    return [f"level-{n}" for n in range(1, cfg["settings"]["levels"] + 1)] + sorted(cfg["groups"])
+
+
+def desired_key_server(cfg: dict) -> dict:
+    members = {g: [] for g in all_groups(cfg)}
+    for user in cfg["users"]:
+        for p in principals(cfg, user):
+            members[p].append(user)
+    s = cfg["settings"]
+    return {
+        "shell": s["shell"],
+        "users": {n: {"fullname": u.get("fullname", ""), "keys": u.get("keys", [])} for n, u in cfg["users"].items()},
+        "absent_users": cfg["removed_users"],
+        "groups": members,
+        "files": [{"path": s["principals_file"], "mode": "0644",
+                   "content": MANAGED_HEADER + "# Unix groups that become certificate principals.\n"
+                   + "".join(g + "\n" for g in all_groups(cfg))}],
+    }
+
+
+def desired_jump_host(cfg: dict, name: str) -> dict:
+    h, s = cfg["hosts"][name], cfg["settings"]
+    allowed = set(h.get("groups", []))
+    users, absent = {}, set(cfg["removed_users"])
+    files, keep = [], set()
+    for user, u in cfg["users"].items():
+        p = [x for x in principals(cfg, user) if x in allowed]
+        if not p:
+            absent.add(user)
+            continue
+        users[user] = {"fullname": u.get("fullname", ""),
+                       "keys": u.get("keys", []) if h.get("personal_keys", False) else []}
+        files.append({"path": f"/etc/ssh/sca-principals/{user}", "content": "".join(x + "\n" for x in p)})
+        keep.add(user)
+    with open(s["ca_public_key"], encoding="utf-8") as f:
+        ca = f.read()
+    listen = h.get("listen", [s["jump_port"]])
+    sources = h.get("sources", s["jump_sources"])
+    sshd = (MANAGED_HEADER
+            + "".join(f"Port {p}\n" for p in listen)
+            + "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n"
+            + "PubkeyAuthentication yes\n"
+            + "TrustedUserCAKeys /etc/ssh/sca-user-ca.pub\n"
+            # Principals are groups, so they alone would let any member's certificate log in to
+            # every account of that group. The command also requires the certificate's key ID
+            # (set by the signer to "<user>@…") to name the target account.
+            + "AuthorizedPrincipalsCommand /usr/local/libexec/sca-principals %u %i\n"
+            + "AuthorizedPrincipalsCommandUser nobody\n"
+            + "X11Forwarding no\nPermitTunnel no\nMaxAuthTries 6\n")
+    nft = ("#!/usr/sbin/nft -f\n" + MANAGED_HEADER + "flush ruleset\n"
+           "table inet filter {\n"
+           "  chain input {\n"
+           "    type filter hook input priority 0; policy drop;\n"
+           "    ct state established,related accept\n"
+           "    ct state invalid drop\n"
+           "    iif lo accept\n"
+           "    meta l4proto { icmp, ipv6-icmp } accept\n"
+           f"    ip saddr {{ {', '.join(sources)} }} tcp dport {{ {', '.join(str(p) for p in listen)} }} accept\n"
+           "  }\n"
+           "  chain forward {\n    type filter hook forward priority 0; policy drop;\n  }\n"
+           "}\n")
+    files += [
+        {"path": "/etc/ssh/sca-user-ca.pub", "content": ca},
+        {"path": "/usr/local/libexec/sca-principals", "content": PRINCIPALS_COMMAND, "mode": "0755"},
+        {"path": "/etc/ssh/sshd_config.d/10-sca-manage.conf", "content": sshd},
+        {"path": "/etc/nftables.conf", "content": nft, "mode": "0755"},
+        {"path": "/etc/apt/apt.conf.d/20auto-upgrades",
+         "content": 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'},
+    ]
+    return {
+        "shell": s["shell"],
+        "packages": ["nftables", "unattended-upgrades"],
+        "users": users,
+        "absent_users": sorted(absent),
+        "files": files,
+        "exclusive_dirs": {"/etc/ssh/sca-principals": sorted(keep)},
+        "hooks": [
+            {"path": "/etc/ssh", "validate": [["sshd", "-t"]], "run": [["systemctl", "reload", "ssh"]]},
+            {"path": "/etc/nftables.conf", "validate": [["nft", "-c", "-f", "/etc/nftables.conf"]],
+             "run": [["nft", "-f", "/etc/nftables.conf"], ["systemctl", "enable", "nftables"]]},
+        ],
+    }
+
+
+def run_node(cfg: dict, node: str, apply: bool) -> dict:
+    if node == "key-server":
+        desired, target = desired_key_server(cfg), None
+    else:
+        desired, h = desired_jump_host(cfg, node), cfg["hosts"][node]
+        target = h
+    req = {"desired": desired, "apply": apply}
+    if target is None:
+        return Node(desired, apply).run()
+    req["expect_hostname"] = target.get("hostname", node)
+    payload = base64.b64encode(json.dumps(req).encode()).decode()
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+           "-o", "LogLevel=ERROR", "-p", str(target.get("port", 22)), f"root@{target['address']}",
+           "python3", "-", "--node", payload]
+    with open(os.path.abspath(__file__), "rb") as script:
+        r = subprocess.run(cmd, stdin=script, capture_output=True, timeout=600, check=False)
+    if r.returncode != 0:
+        return {"error": f"ssh failed ({r.returncode}): {r.stderr.decode(errors='replace').strip()[-300:]}"}
+    try:
+        return json.loads(r.stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": f"bad answer: {r.stdout.decode(errors='replace')[-300:]}"}
+
+
+def nodes(cfg: dict, only: str | None) -> list[str]:
+    all_nodes = ["key-server", *sorted(cfg["hosts"])]
+    if only and only not in all_nodes:
+        raise Error(f"unknown node {only} (nodes: {', '.join(all_nodes)})")
+    return [only] if only else all_nodes
+
+
+def cmd_check(cfg: dict, args, apply: bool = False, detail: bool = False) -> int:
+    errors = validate(cfg)
+    results = {}
+    if errors:
+        results["config"] = {"error": "; ".join(errors)}
+    else:
+        for n in nodes(cfg, args.host):
+            try:
+                results[n] = run_node(cfg, n, apply)
+            except (Error, OSError, subprocess.SubprocessError) as e:
+                results[n] = {"error": str(e)}
+    if getattr(args, "json", False):
+        print(json.dumps(results, indent=2))
+    else:
+        for n, r in results.items():
+            if "error" in r:
+                print(f"✗ {n}: {r['error']}")
+                continue
+            real = [c for c in r["changes"] if not c.get("info")]
+            notes = [c for c in r["changes"] if c.get("info")]
+            word = "changed" if apply else "differs"
+            print(f"{'✓' if not real else ('●' if apply else '✗')} {n}: "
+                  f"{'in sync' if not real else f'{len(real)} item(s) {word}'}"
+                  f"{' (reboot required)' if r.get('info', {}).get('reboot_required') else ''}")
+            for c in real + notes:
+                print(f"    {c['what']}")
+                if detail and c["detail"]:
+                    print("".join(f"        {ln}\n" for ln in c["detail"].rstrip().splitlines()), end="")
+    if any("error" in r for r in results.values()):
+        return 2
+    if not apply and any(not c.get("info") for r in results.values() for c in r["changes"]):
+        return 1
+    return 0
+
+
+def cmd_apply(cfg: dict, args) -> int:
+    rc = cmd_check(cfg, args, apply=False, detail=True)
+    if rc == 0:
+        print("Nothing to do.")
+        return 0
+    if rc == 2:
+        return 2
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise Error("not a terminal: use --yes to apply")
+        if input("Apply these changes? [y/N] ").strip().lower() not in ("y", "yes", "j", "ja"):
+            print("Aborted.")
+            return 1
+    print("Applying …")
+    rc = cmd_check(cfg, args, apply=True)
+    return rc
+
+
+# listing ----------------------------------------------------------------------------------
+
+def _fp(key: str) -> str:
+    r = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input=key, capture_output=True, text=True, check=False)
+    return r.stdout.split()[1] if r.returncode == 0 else "?"
+
+
+def cmd_list(cfg: dict, _args) -> int:
+    print("Users:")
+    for n, u in sorted(cfg["users"].items()):
+        print(f"  {n:<10} level {u.get('level', 0)}  groups: {', '.join(u.get('groups', [])) or '-'}  "
+              f"keys: {len(u.get('keys', []))}  {u.get('fullname', '')}")
+    print("Groups:")
+    for g in all_groups(cfg):
+        print(f"  {g:<12} {', '.join(sorted(n for n in cfg['users'] if g in principals(cfg, n))) or '-'}")
+    print("Hosts:")
+    for n, h in sorted(cfg["hosts"].items()):
+        print(f"  {n:<12} {h['address']}:{h.get('port', 22)}  groups: {', '.join(h.get('groups', []))}")
+    if cfg["removed_users"]:
+        print(f"Removed users: {', '.join(sorted(cfg['removed_users']))}")
+    return 0
+
+
+def cmd_user(cfg: dict, args) -> int:
+    us = cfg["users"]
+    if args.action == "list":
+        return cmd_list({**cfg, "hosts": {}, "removed_users": []}, args)
+    name = args.name or ""
+    if args.action == "show":
+        if name not in us:
+            raise Error(f"no user {name}")
+        u = us[name]
+        print(f"{name}: {u.get('fullname', '')}\n  level {u.get('level', 0)}\n  principals: {', '.join(principals(cfg, name))}")
+        for k in u.get("keys", []):
+            print(f"  key {_fp(k)} {_key_label(k)}")
+        hosts = [h for h, hv in cfg["hosts"].items() if set(principals(cfg, name)) & set(hv.get("groups", []))]
+        print(f"  jump hosts: {', '.join(sorted(hosts)) or '-'}")
+        return 0
+    if args.action == "add":
+        if name in us:
+            raise Error(f"user {name} exists")
+        us[name] = {"fullname": args.fullname or "", "level": args.level or 0, "groups": args.groups or [], "keys": []}
+        if name in cfg["removed_users"]:
+            cfg["removed_users"].remove(name)
+    elif name not in us:
+        raise Error(f"no user {name}")
+    elif args.action == "remove":
+        del us[name]
+        cfg["removed_users"] = sorted(set(cfg["removed_users"]) | {name})
+    elif args.action == "set-level":
+        us[name]["level"] = args.level
+    elif args.action == "set-groups":
+        us[name]["groups"] = sorted(set(args.groups or []))
+    return 3  # file changed
+
+
+def cmd_key(cfg: dict, args) -> int:
+    if args.action == "list":
+        for n in sorted([args.name] if args.name else cfg["users"]):
+            for k in cfg["users"].get(n, {}).get("keys", []):
+                print(f"{n:<10} {_fp(k)} {_key_label(k)}")
+        return 0
+    u = cfg["users"].get(args.name)
+    if u is None:
+        raise Error(f"no user {args.name}")
+    if args.action == "add":
+        text = args.key
+        if os.path.isfile(text):
+            with open(text, encoding="utf-8") as f:
+                text = f.read()
+        new = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+        u.setdefault("keys", []).extend(k for k in new if k not in u["keys"])
+    else:
+        before = len(u.get("keys", []))
+        u["keys"] = [k for k in u.get("keys", []) if args.key not in (_fp(k), k) and not k.endswith(" " + args.key)]
+        if len(u["keys"]) == before:
+            raise Error(f"no key matching {args.key}")
+    return 3
+
+
+def cmd_group(cfg: dict, args) -> int:
+    gs = cfg["groups"]
+    if args.action in ("list", "show"):
+        for g in [args.name] if args.name else all_groups(cfg):
+            hosts = [h for h, hv in cfg["hosts"].items() if g in hv.get("groups", [])]
+            print(f"{g:<12} members: {', '.join(sorted(n for n in cfg['users'] if g in principals(cfg, n))) or '-'}"
+                  f"  jump hosts: {', '.join(sorted(hosts)) or '-'}")
+        return 0
+    name = args.name or ""
+    if args.action == "add":
+        gs.setdefault(name, {"description": args.description or ""})
+    elif args.action == "remove":
+        gs.pop(name, None)
+        for u in cfg["users"].values():
+            u["groups"] = [g for g in u.get("groups", []) if g != name]
+    elif args.action == "members":
+        for m in args.members or []:
+            user = cfg["users"].get(m[1:])
+            if m[:1] not in "+-" or user is None:
+                raise Error(f"use +user or -user with a known user: {m}")
+            gl = set(user.get("groups", []))
+            gl = gl | {name} if m[0] == "+" else gl - {name}
+            user["groups"] = sorted(gl)
+    return 3
+
+
+def cmd_host(cfg: dict, args) -> int:
+    hs = cfg["hosts"]
+    if args.action in ("list", "show"):
+        for n in [args.name] if args.name else sorted(hs):
+            h = hs[n]
+            users = sorted(u for u in cfg["users"] if set(principals(cfg, u)) & set(h.get("groups", [])))
+            print(f"{n:<12} {h['address']}:{h.get('port', 22)}  groups: {', '.join(h.get('groups', []))}  "
+                  f"users: {', '.join(users) or '-'}")
+        return 0
+    if args.action != "add" and args.name not in hs:
+        raise Error(f"no host {args.name}")
+    if args.action == "add":
+        if not args.address:
+            raise Error("--address missing")
+        hs[args.name] = {"address": args.address, "port": args.port or 22, "groups": args.groups or []}
+    elif args.action == "remove":
+        hs.pop(args.name, None)
+    elif args.action == "set":
+        h = hs[args.name]
+        for k, v in (("address", args.address), ("port", args.port), ("groups", args.groups)):
+            if v:
+                h[k] = v
+        if args.listen:
+            h["listen"] = [int(p) for p in args.listen]
+    return 3
+
+
+def cmd_import(cfg: dict, args) -> int:
+    """Take users, levels, groups and keys from the live key server (and full names from Ansible)."""
+    if cfg["users"] and not args.force:
+        raise Error(f"{CONFIG} already has users (use --force to merge)")
+    fullnames = {}
+    if args.ansible:
+        with open(os.path.join(args.ansible, "group_vars/all/users.yaml"), encoding="utf-8") as f:
+            text = f.read()
+        for m in re.finditer(r'^  - username: "(\w+)"\n(?:    fullname: "([^"]*)"\n)?', text, re.MULTILINE):
+            fullnames[m.group(1)] = m.group(2) or ""
+        rem = re.search(r"^remove_users:\n((?:  - .*\n)+)", text, re.MULTILINE)
+        if rem:
+            cfg["removed_users"] = sorted(set(cfg["removed_users"]) | set(re.findall(r'"(\w+)"', rem.group(1))))
+    levels = cfg["settings"]["levels"]
+    pc = cfg["settings"]["principals_file"]
+    with open(pc, encoding="utf-8") as f:
+        listed = [ln.split()[0] for ln in f if ln.strip() and not ln.startswith("#")]
+    for g in listed:
+        if not g.startswith("level-"):
+            cfg["groups"].setdefault(g, {"description": ""})
+    level_members = {n: set(grp.getgrnam(f"level-{n}").gr_mem) for n in range(1, levels + 1)}
+    names = set().union(*level_members.values())
+    for n in sorted(names):
+        pw = pwd.getpwnam(n)
+        lvl = max((k for k, m in level_members.items() if n in m), default=0)
+        ak = os.path.join(pw.pw_dir, ".ssh/authorized_keys")
+        keys = []
+        if os.path.isfile(ak):
+            with open(ak, encoding="utf-8") as f:
+                keys = [ln.strip() for ln in f if KEY_RE.match(ln.strip())]
+        cfg["users"][n] = {"fullname": fullnames.get(n, pw.pw_gecos.split(",")[0]), "level": lvl,
+                           "groups": sorted(g for g in cfg["groups"] if n in grp.getgrnam(g).gr_mem),
+                           "keys": keys}
+    cfg["removed_users"] = sorted(set(cfg["removed_users"]) - set(cfg["users"]))
+    print(f"Imported {len(cfg['users'])} users, {len(cfg['groups'])} groups.")
+    return 3
+
+
+def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--node":
+        return node_main(sys.argv[2])
+    ap = argparse.ArgumentParser(prog="sca-manage", description=__doc__.split("\n\n")[0].strip())
+    ap.add_argument("--config", default=os.environ.get("SCA_MANAGE_CONFIG", "/etc/sca/manage.toml"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list", help="overview of users, groups and hosts")
+    for name, hlp in (("check", "compare with the live state (exit 0 in sync, 1 differs, 2 error)"),
+                      ("diff", "like check, with details"), ("apply", "make the live state match")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("--host", help="only this node (key-server or a host name)")
+        p.add_argument("--json", action="store_true", help=argparse.SUPPRESS if name == "apply" else "JSON output")
+        if name == "apply":
+            p.add_argument("--yes", action="store_true", help="do not ask")
+    p = sub.add_parser("user")
+    p.add_argument("action", choices=["list", "show", "add", "remove", "set-level", "set-groups"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("--level", type=int)
+    p.add_argument("--groups", nargs="*")
+    p.add_argument("--fullname")
+    p = sub.add_parser("key")
+    p.add_argument("action", choices=["list", "add", "remove"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("key", nargs="?", help="add: key line or file; remove: fingerprint, comment or key line")
+    p = sub.add_parser("group")
+    p.add_argument("action", choices=["list", "show", "add", "remove", "members"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("members", nargs="*", help="members: +user / -user")
+    p.add_argument("--description")
+    p = sub.add_parser("host")
+    p.add_argument("action", choices=["list", "show", "add", "remove", "set"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("--address")
+    p.add_argument("--port", type=int)
+    p.add_argument("--groups", nargs="*")
+    p.add_argument("--listen", nargs="*", help="sshd ports on the host (default: settings.jump_port)")
+    p = sub.add_parser("import", help="initial import from the live key server")
+    p.add_argument("--ansible", help="old Ansible tree (full names, remove_users)")
+    p.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    global CONFIG
+    CONFIG = args.config
+    try:
+        if os.geteuid() != 0:
+            raise Error("run as root")
+        cfg = load(CONFIG)
+        handler = {"list": cmd_list, "check": cmd_check, "diff": lambda c, a: cmd_check(c, a, detail=True),
+                   "apply": cmd_apply, "user": cmd_user, "key": cmd_key, "group": cmd_group,
+                   "host": cmd_host, "import": cmd_import}[args.cmd]
+        if args.cmd in ("user", "key", "group", "host") and args.action not in ("list", "show") and not args.name:
+            raise Error("name missing")
+        rc = handler(cfg, args)
+        if rc == 3:
+            errors = validate(cfg)
+            if errors:
+                raise Error("not saved: " + "; ".join(errors))
+            save(cfg, CONFIG)
+            print(f"Saved {CONFIG}. Review with: sca-manage diff")
+            rc = 0
+        return rc
+    except Error as e:
+        print(f"sca-manage: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(KeyboardInterrupt):
+        sys.exit(main())

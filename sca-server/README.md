@@ -78,6 +78,7 @@ Rules that keep the levels apart:
 | `vtpm-backend/sshd_config.d/…`, `sca-fwd/…` | tunnel login per level |
 | `../sshagentmux.py` | the mux itself (same file on key server and backend) |
 | `key-server/ca/` | certificate broker, `sca-cert` command, `principals.conf` |
+| `manage/sca-manage` | users, keys, groups and jump hosts from one desired-state file |
 | `vtpm-backend/ca/`, `sshd_config.d/61-sca-ca.conf.in`, `sca-fwd/authorized_keys-ca.in` | user CA: signer, CA agent, tunnel login |
 
 ## Installation
@@ -318,9 +319,22 @@ Either per account in `authorized_keys` (no sshd change):
 cert-authority,principals="level-3,customer-a" <content of ca.pub>
 ```
 
-or for the whole host: `TrustedUserCAKeys /etc/ssh/sca-user-ca.pub` plus
-`AuthorizedPrincipalsFile /etc/ssh/principals/%u` (one principal per line).
+or for the whole host: `TrustedUserCAKeys /etc/ssh/sca-user-ca.pub` plus an
+`AuthorizedPrincipalsCommand` (see `sca-manage`, which sets this up on jump hosts).
 `principals=` matches if the certificate has **any** of the listed principals.
+
+**Principals are groups, not users.** `cert-authority,principals="level-3"` on a *shared*
+account (e.g. root) admits every level-3 member, which is the intent. On *personal*
+accounts do not use group principals alone (`AuthorizedPrincipalsFile` with `level-1` for
+every user would let any level-1 member log in as any other): bind the account to the
+certificate's key ID, which the signer sets to `<user>@…`:
+
+```
+AuthorizedPrincipalsCommand /usr/local/libexec/sca-principals %u %i
+AuthorizedPrincipalsCommandUser nobody
+```
+
+The command prints the account's principals only if the key ID starts with `<account>@`.
 
 Verify as a user who is in a listed group:
 
@@ -341,6 +355,49 @@ Notes:
   a user from a group takes effect at the next renewal (at most 12 h).
 - For a key file without an agent, ssh needs `IdentityFile` next to `CertificateFile`; the
   client config sets both.
+
+## sca-manage (users, keys, groups, jump hosts)
+
+`manage/sca-manage` (Python stdlib, run as root on the key server) keeps users, their login
+keys, certificate groups and jump hosts in one TOML file (default `/etc/sca/manage.toml`;
+keep it in a private git repository, never in this one).
+
+```toml
+removed_users = ["olduser"]
+
+[settings]
+jump_sources = ["192.0.2.3"]          # key server address: the only source allowed on jump hosts
+
+[groups.customer-a]
+description = ""
+
+[users.alice]
+fullname = "Alice"
+level = 3                             # member of level-1 .. level-3
+groups = ["customer-a"]
+keys = ["ssh-ed25519 AAAA… alice@laptop"]   # login keys for the key server
+
+[hosts.jump-l1]
+address = "192.0.2.21"
+port = 9922
+groups = ["level-1"]                  # which groups this jump host admits (level-N or customer groups)
+```
+
+```sh
+sca-manage import [--ansible DIR]     # first import from the live key server
+sca-manage list | user … | key … | group … | host …   # edit the file
+sca-manage check                       # read-only; exit 0 in sync, 1 differs, 2 error; --json
+sca-manage diff                        # what apply would change
+sca-manage apply [--host NAME] [--yes]
+```
+
+- **Key server:** users, Unix groups and members, `authorized_keys` (exclusive), `principals.conf`.
+- **Jump hosts** (over ssh as root; the script runs there with `python3 -`): accounts for the
+  members of the host's groups, the user CA, `AuthorizedPrincipalsCommand` bound to the
+  certificate key ID, sshd drop-in, nftables (SSH only from `jump_sources`), unattended-upgrades.
+  Users log in with their `sca` certificate; no personal keys on jump hosts.
+- Every changed file is backed up to `/root/backup/sca-manage/<time>/` on the node; removed
+  users' homes are archived there.
 
 ## Operations
 

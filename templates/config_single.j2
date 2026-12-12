@@ -149,6 +149,14 @@ Host mydev40 sca-mydev40 sca-mydev40_my sca-mydev40_local sca-mydev40_direct sca
 
 
 
+# Jump hosts admit SSH certificates from the key server (no personal keys there).
+# ssh needs the private key of the certified key: from the agent or IdentityFile.
+Match tagged sca-jmp
+	CertificateFile {{ sca_cert_file }}
+{% if use_my_ssh_key %}
+	IdentityFile {{ my_ssh_key }}
+{% endif %}
+
 {% if multi_key_server %}
 # Multiple SCA key servers: the first one that accepts a TCP connection on its
 # port wins. Must follow the Host blocks above, which set the Tag. Port only
