@@ -1,0 +1,1 @@
+from="@SCA_KEY_SERVER_ADDR@",restrict,command="/usr/bin/socat STDIO UNIX-CONNECT:/run/sca-mux-level@LEVEL@/agent.sock" REPLACE_WITH_CONTENT_OF_tunnel-level@LEVEL@.pub

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Bridge stdin/stdout to the level-N agent on the vTPM backend.
+# The backend forces the command for this key: socat to its level's read-only mux.
+# Key: systemd credential "tunnel" (sca-vtpm-bridge@N), else /etc/sca-mux/tunnel-levelN (root).
+set -eu
+n=${1:-}
+case "$n" in ''|*[!0-9]*) echo "usage: $0 LEVEL" >&2; exit 2 ;; esac
+key=/etc/sca-mux/tunnel-level$n
+if [ -n "${CREDENTIALS_DIRECTORY:-}" ] && [ -r "$CREDENTIALS_DIRECTORY/tunnel" ]; then key=$CREDENTIALS_DIRECTORY/tunnel; fi
+exec /usr/bin/ssh -F /dev/null -T -p @SCA_VTPM_PORT@ \
+  -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=@SCA_VTPM_KNOWN_HOSTS@ -o GlobalKnownHostsFile=/dev/null \
+  -o IdentitiesOnly=yes -o IdentityAgent=none -o IdentityFile="$key" \
+  -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -o ClearAllForwardings=yes -o ForwardAgent=no -o ControlMaster=no -o ControlPath=none \
+  -o LogLevel=ERROR \
+  @SCA_VTPM_USER_PREFIX@"$n"@@SCA_VTPM_HOST@

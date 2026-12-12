@@ -1,0 +1,24 @@
+# One yubikey-agent per level and card. Needs a yubikey-agent build that supports -cardserial.
+# Card serial and name come from /etc/yubikey-agent/level@LEVEL@.env (not in git):
+#   YUBIKEY_SERIAL=<card serial>
+#   YUBIKEY_NAME=<label>
+[Unit]
+Description=yubikey-agent for SCA level @LEVEL@
+Documentation=https://filippo.io/yubikey-agent
+After=pcscd.service
+
+[Service]
+EnvironmentFile=/etc/yubikey-agent/level@LEVEL@.env
+RuntimeDirectory=yubikey-agent
+RuntimeDirectoryPreserve=yes
+ExecStartPre=-/bin/rm -f %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
+ExecStart=yubikey-agent -l %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock -cardserial ${YUBIKEY_SERIAL} -name=${YUBIKEY_NAME}
+ExecStartPost=sleep 2
+ExecStartPost=chgrp @SCA_LEVEL_GROUP_PREFIX@@LEVEL@ %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
+ExecStartPost=chmod 770 %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
+ExecReload=/bin/kill -HUP $MAINPID
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=default.target

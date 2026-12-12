@@ -17,3 +17,5 @@ hosts
 hosts/
 sca.sh
 sca.py
+sca-server/config.env
+sca-server/out/

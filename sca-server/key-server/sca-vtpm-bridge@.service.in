@@ -1,0 +1,31 @@
+[Unit]
+Description=SCA bridge to the level %i vTPM agent on the vTPM backend (see sca-server/README.md)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=@SCA_MUX_USER_PREFIX@%i
+Group=@SCA_LEVEL_GROUP_PREFIX@%i
+RuntimeDirectory=sca-mux/vtpm-%i
+RuntimeDirectoryMode=0700
+LoadCredential=tunnel:/etc/sca-mux/tunnel-level%i
+Environment=HOME=/run/sca-mux/vtpm-%i
+# One SSH session per connection; the mux keeps one connection open.
+ExecStart=/usr/bin/socat UNIX-LISTEN:/run/sca-mux/vtpm-%i/agent.sock,fork,mode=0600,unlink-early "EXEC:/usr/local/libexec/sca-mux/vtpm-connect %i"
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

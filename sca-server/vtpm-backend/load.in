@@ -1,0 +1,15 @@
+#!/bin/sh
+# ExecStartPost of sca-agent@N: wait for the agent socket, then load the
+# TPM-backed keys of the level store via PKCS#11 (PIN from the systemd credential).
+set -eu
+sock=${SCA_AGENT_SOCK:?SCA_AGENT_SOCK not set}
+i=0
+while [ ! -S "$sock" ]; do
+  i=$((i + 1)); [ "$i" -le 50 ] || { echo "agent socket missing" >&2; exit 1; }
+  sleep 0.2
+done
+chmod 0660 "$sock"
+SSH_AUTH_SOCK=$sock SSH_ASKPASS=/usr/local/libexec/sca-agent/askpass \
+  SSH_ASKPASS_REQUIRE=force DISPLAY=none \
+  ssh-add -s @SCA_PKCS11_MODULE@ </dev/null
+SSH_AUTH_SOCK=$sock ssh-add -l

@@ -1,0 +1,16 @@
+# SCA level @LEVEL@ tunnel user from the key server. No forwarding at all: the key can only
+# run socat to the level's read-only mux (sca-agent-ro@@LEVEL@), which serves the agent.
+# A Match block ends at the end of this file.
+Match User @SCA_VTPM_USER_PREFIX@@LEVEL@
+    AuthorizedKeysFile /etc/ssh/sca-fwd/%u
+    AuthenticationMethods publickey
+    DisableForwarding yes
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    PermitTTY no
+    X11Forwarding no
+    PermitTunnel no
+    PermitListen none
+    PermitOpen none
+    ForceCommand /usr/bin/socat STDIO UNIX-CONNECT:/run/sca-mux-level@LEVEL@/agent.sock

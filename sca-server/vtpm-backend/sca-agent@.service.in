@@ -1,0 +1,36 @@
+[Unit]
+Description=SCA ssh-agent with TPM-backed keys, level %i (runs as the level tunnel user: ssh-agent serves only its own uid)
+ConditionPathExists=/dev/tpmrm0
+After=systemd-udev-settle.service
+
+[Service]
+Type=exec
+User=@SCA_VTPM_USER_PREFIX@%i
+Group=@SCA_VTPM_GROUP_PREFIX@%i
+SupplementaryGroups=tss
+RuntimeDirectory=sca-agent-level%i
+RuntimeDirectoryMode=0750
+LoadCredential=userpin:/etc/sca-agent/level-%i.userpin
+Environment=HOME=/var/lib/sca-vtpm/level-%i
+Environment=TPM2_PKCS11_STORE=/var/lib/sca-vtpm/level-%i
+Environment=TPM2_PKCS11_TCTI=device:/dev/tpmrm0
+Environment=TPM2_PKCS11_LOG_LEVEL=0
+Environment=SCA_AGENT_SOCK=/run/sca-agent-level%i/agent.sock
+ExecStart=/usr/bin/ssh-agent -D -a /run/sca-agent-level%i/agent.sock
+ExecStartPost=/usr/local/libexec/sca-agent/load
+Restart=on-failure
+SuccessExitStatus=2
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sca-vtpm/level-%i
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

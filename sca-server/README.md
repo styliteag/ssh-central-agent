@@ -1,0 +1,269 @@
+# sca-server: the key server behind `sca`
+
+The `sca` client (repository root) forwards one agent socket from the **key server**
+(`sca-key` in the client config) to the user's machine. This directory holds the server
+side: how the key server serves hardware-backed SSH keys per **security level**, from
+YubiKeys and/or from a vTPM backend, merged into one agent per level.
+
+Everything here is templates and documentation. Nothing installs itself: `render.py`
+writes rendered files to `out/`, you copy them by hand.
+
+```
+client (sca)                key server                                       vTPM backend (optional)
+────────────                ──────────                                       ───────────────────────
+ssh -L …:/home/<user>/yubikey-agent.sock ──► ~/yubikey-agent.sock (symlink set by bash.bashrc)
+                                                 │
+                                                 ▼
+                                    /run/sca-mux/level-N/agent.sock  (group level-N, 0660)
+                                    sca-mux@N  (sshagentmux.py --listen, read-only)
+                                      ├─ vtpm:    /run/sca-mux/vtpm-N/agent.sock
+                                      │           sca-vtpm-bridge@N (socat) → vtpm-connect N → ssh ──► sshd: forced socat
+                                      │                                                                │
+                                      │                                         sca-agent-ro@N (read-only mux, sign log)
+                                      │                                         sca-agent@N (ssh-agent + tpm2-pkcs11) → vTPM
+                                      └─ yubikey: /run/yubikey-agent/yubikey-agent-levelN.sock
+                                                  yubikey-agent-levelN → pcscd → YubiKey (local USB or USB-over-IP)
+```
+
+You can run the key server with YubiKeys only, vTPM only, or both (both: e.g. during a
+migration). The mux takes any number of upstream agents per level.
+
+## Contract with the client (do not rename)
+
+| Item | Value |
+|---|---|
+| Level query | `ssh -o SetEnv=SCA_NOLEVEL=1 sca-key groups` → the user's groups `level-1` … `level-N` |
+| Agent session | `ssh -L <local>:/home/<user>/yubikey-agent.sock -o SetEnv=SCA_LEVEL=N sca-key ragent <info>` |
+| Environment | only `SCA_LEVEL`, `SCA_NOLEVEL` (sshd `AcceptEnv … SCA_*`) |
+| Command word | `ragent` (the client cleans up processes matching `" ragent "`) |
+| Socket path | `/home/<user>/yubikey-agent.sock` (a symlink, the name is historic) |
+
+## Security model
+
+| Hop | Protection |
+|---|---|
+| Key server login | user's own SSH key |
+| Mux socket | Unix group `level-N` (file permissions); a level-2 user cannot open the level-3 socket |
+| Mux | only list and sign; add, remove and lock are refused; signs are logged with user and pid |
+| Bridge socket | 0600, only the level's mux user |
+| Tunnel to backend | own key per level, pinned host key, `from=<key server>`, forced `socat`, no shell, no PTY, no forwarding |
+| Backend | read-only mux in front of each agent; one user, store and PIN per level |
+| Private keys | YubiKey: never leave the card. vTPM: stored wrapped by the TPM; only this TPM can use them |
+
+Rules that keep the levels apart:
+
+- **Root on the backend can use every level.** Allow only top-level keys (or admin keys)
+  in the backend's `/root/.ssh/authorized_keys`, never a level-1/level-2 key, and restrict
+  them with `from="<key server>"`. The same applies to root on the key server.
+- The vTPM state and the PIN files are part of every backup, snapshot and clone of the
+  backend VM. Whoever can read those can copy the keys. Exclude the VM from backups or
+  limit backup access accordingly.
+- Users get the highest level they are a member of (`SCA_LEVEL` can pick a lower one).
+
+## Files
+
+| Path | Purpose |
+|---|---|
+| `config.example.env` | settings (copy to `config.env`, gitignored) |
+| `render.py` | renders `*.in` with the settings into `out/` (`@LEVEL@` files once per level) |
+| `key-server/sshd_config.sca` | sshd settings the client needs |
+| `key-server/ragent` | the session command |
+| `key-server/bash.bashrc.sca` | socket selection per level (mux first, YubiKey socket as fallback) |
+| `key-server/yubikey-agent-level@LEVEL@.service.in`, `pcscd.service.d/` | YubiKey agents |
+| `key-server/sca-mux@.service.in`, `level-@LEVEL@.conf.in` | the per-level mux and its upstream list |
+| `key-server/sca-vtpm-bridge@.service.in`, `vtpm-connect.in` | bridge to the vTPM backend |
+| `vtpm-backend/sca-agent@.service.in`, `load.in`, `askpass` | ssh-agent per level with the TPM keys |
+| `vtpm-backend/sca-agent-ro@.service.in` | read-only mux in front of each backend agent |
+| `vtpm-backend/sshd_config.d/…`, `sca-fwd/…` | tunnel login per level |
+| `../sshagentmux.py` | the mux itself (same file on key server and backend) |
+
+## Installation
+
+Tested with Ubuntu 26.04 (key server) and Debian 13 (backend), OpenSSH 10, Python 3.12+.
+Commands run as root. `N` stands for each level (1, 2, 3); repeat per level.
+
+### 0. Render the files
+
+```sh
+cd sca-server
+cp config.example.env config.env      # set addresses, prefixes, levels
+python3 render.py                     # → out/key-server/…, out/vtpm-backend/…
+```
+
+### 1. Key server: base
+
+```sh
+apt install openssh-server socat python3
+for N in 1 2 3; do groupadd level-$N; done
+usermod -aG level-1,level-2,level-3 alice     # a level-3 user: member of all levels up to 3
+usermod -aG level-1,level-2 bob               # a level-2 user
+```
+
+- Merge `out/key-server/sshd_config.sca` into `/etc/ssh/sshd_config`, `sshd -t`, `systemctl reload ssh`.
+- `install -m 0755 out/key-server/ragent /usr/local/bin/ragent`.
+- Add `out/key-server/bash.bashrc.sca` to `/etc/bash.bashrc`, above the line that returns
+  for non-interactive shells. bash sources it for the `ragent` session as well.
+
+### 2. Key server: YubiKeys (optional)
+
+One YubiKey per level, each with an SSH key in its PIV slot.
+
+1. Attach the cards: locally by USB, or from a USB hub over the network (USB-over-IP,
+   e.g. VirtualHere). Secure a network hub: firewall, authentication, no public exposure.
+2. `apt install pcscd`; install a `yubikey-agent` build that supports `-cardserial`
+   (needed to bind one agent to one card). Create the key on each card once
+   (`yubikey-agent -setup`, card by card).
+3. Per level, `/etc/yubikey-agent/levelN.env` (root 0600, not in git):
+   ```
+   YUBIKEY_SERIAL=<card serial>
+   YUBIKEY_NAME=<label shown as key comment>
+   ```
+4. Install the units and start them:
+   ```sh
+   install -m 0644 out/key-server/yubikey-agent-levelN.service /etc/systemd/system/
+   install -D -m 0644 out/key-server/pcscd.service.d/sca.conf /etc/systemd/system/pcscd.service.d/sca.conf
+   systemctl daemon-reload && systemctl enable --now yubikey-agent-level1 yubikey-agent-level2 yubikey-agent-level3
+   ls -l /run/yubikey-agent/        # sockets root:level-N 0770
+   ```
+
+YubiKeys only? Then sections 3–5 are optional: set `SCA_MUX_ORDER="yubikey"` and still
+use the mux (read-only, sign log), or skip it and bash.bashrc uses the YubiKey sockets.
+
+### 3. vTPM backend (optional)
+
+A VM with a TPM 2.0 (e.g. Proxmox vTPM), Debian 13.
+
+```sh
+apt install openssh-server socat python3 tpm2-tools libtpm2-pkcs11-1 libtpm2-pkcs11-tools
+ls -l /dev/tpmrm0
+```
+
+Persistent primary key (once; skip if `tpm2_getcap handles-persistent` already shows it):
+
+```sh
+tpm2_createprimary -C o -g sha256 -G ecc -c /root/primary.ctx
+tpm2_evictcontrol -C o -c /root/primary.ctx 0x81000001 && rm /root/primary.ctx
+```
+
+Per level N: group, user, store, PINs, key:
+
+```sh
+groupadd --system sca-lN
+useradd --system --gid sca-lN --home-dir /var/lib/sca-vtpm/level-N --create-home \
+        --shell /bin/sh --comment "SCA level N vTPM agent and tunnel login" scafwdN
+chmod 0700 /var/lib/sca-vtpm/level-N
+install -d -m 0700 /etc/sca-agent
+( umask 077; openssl rand -hex 16 > /etc/sca-agent/level-N.userpin; openssl rand -hex 16 > /etc/sca-agent/level-N.sopin )
+S=/var/lib/sca-vtpm/level-N
+runuser -u scafwdN -g tss -- tpm2_ptool init --primary-handle=0x81000001 --path=$S
+runuser -u scafwdN -g tss -- tpm2_ptool addtoken --pid=1 --label=sca-level-N \
+        --userpin="$(cat /etc/sca-agent/level-N.userpin)" --sopin="$(cat /etc/sca-agent/level-N.sopin)" --path=$S
+runuser -u scafwdN -g tss -- tpm2_ptool addkey --label=sca-level-N --key-label=sca-level-N-vtpm-YYYYMM \
+        --algorithm=ecc384 --userpin="$(cat /etc/sca-agent/level-N.userpin)" --path=$S
+```
+
+Notes: the shell is `/bin/sh` because sshd runs the forced command through the login
+shell. The PINs appear briefly in the process list during `tpm2_ptool`; run it on a host
+without other users. TPMs do not support Ed25519; use ECDSA P-384 (`ecc384`) or RSA.
+
+Agents, read-only muxes and the tunnel login:
+
+```sh
+install -D -m 0755 out/vtpm-backend/load    /usr/local/libexec/sca-agent/load
+install -D -m 0755 out/vtpm-backend/askpass /usr/local/libexec/sca-agent/askpass
+install -D -m 0644 ../sshagentmux.py        /usr/local/lib/sca-mux/sshagentmux.py
+install -m 0644 out/vtpm-backend/sca-agent@.service out/vtpm-backend/sca-agent-ro@.service /etc/systemd/system/
+install -m 0644 out/vtpm-backend/sshd_config.d/60-sca-fwd-levelN.conf /etc/ssh/sshd_config.d/
+install -d -m 0755 /etc/ssh/sca-fwd     # tunnel keys are added in section 4
+systemctl daemon-reload
+systemctl enable --now sca-agent@1 sca-agent@2 sca-agent@3 sca-agent-ro@1 sca-agent-ro@2 sca-agent-ro@3
+runuser -u scafwdN -- env SSH_AUTH_SOCK=/run/sca-mux-levelN/agent.sock ssh-add -l   # one key per level
+sshd -t && systemctl reload ssh
+```
+
+Lock down root on the backend (see Security model): only top-level/admin keys in
+`/root/.ssh/authorized_keys`, each with `from="<key server address>"`.
+
+### 4. Key server: bridge to the backend
+
+```sh
+install -d -m 0755 /etc/sca-mux
+for N in 1 2 3; do ssh-keygen -t ed25519 -N '' -C "sca tunnel level $N" -f /etc/sca-mux/tunnel-level$N; done
+```
+
+- Pin the backend host key: compare `ssh-keyscan -p <port> <backend>` with the
+  fingerprint shown on the backend's console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`),
+  then write the scanned line to `/etc/sca-mux/known_hosts`. Never skip this check.
+- On the backend, per level: put the key from `/etc/sca-mux/tunnel-levelN.pub` into
+  `out/vtpm-backend/sca-fwd/authorized_keys-levelN` (replace the marker) and install it as
+  `/etc/ssh/sca-fwd/scafwdN` (root 0644).
+- On the key server:
+  ```sh
+  install -D -m 0755 out/key-server/vtpm-connect /usr/local/libexec/sca-mux/vtpm-connect
+  install -m 0644 out/key-server/sca-vtpm-bridge@.service /etc/systemd/system/
+  ```
+
+### 5. Key server: the mux per level
+
+```sh
+for N in 1 2 3; do
+  useradd --system --gid level-$N --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin scamux$N
+  install -m 0644 out/key-server/level-$N.conf /etc/sca-mux/level-$N.conf
+done
+install -D -m 0644 ../sshagentmux.py /usr/local/lib/sca-mux/sshagentmux.py
+install -m 0644 out/key-server/sca-mux@.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now sca-vtpm-bridge@1 sca-vtpm-bridge@2 sca-vtpm-bridge@3 sca-mux@1 sca-mux@2 sca-mux@3
+```
+
+Drop `vtpm` or `yubikey` lines from `/etc/sca-mux/level-N.conf` if you have only one
+source (and skip the bridge units without a backend).
+
+### 6. Verify
+
+Run as an unprivileged member of the level, e.g. `runuser -u nobody -g level-N --`:
+
+```sh
+SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -l    # all keys of level N, in SCA_MUX_ORDER
+SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -D    # must fail: "Failed to remove all identities"
+```
+
+- A member of level N−1 only: opening `/run/sca-mux/level-N/agent.sock` → `Permission denied`.
+- Sign test: `ssh-keygen -Y sign -f <public key file> -n test < file`, then `ssh-keygen -Y verify`.
+- Stop `sca-vtpm-bridge@N`: the mux keeps serving the YubiKey key; start it again.
+- From a client: `sca` shows the keys of the user's level; log in to a target with each key.
+- `journalctl -u sca-mux@N` logs each sign with key, source agent, user and pid.
+
+## Operations
+
+- **Add a source or change the order:** edit `/etc/sca-mux/level-N.conf`, `systemctl restart sca-mux@N`
+  (about one second; open client connections reconnect).
+- **Rotate a vTPM key:** `tpm2_ptool addkey` a new key in the level store,
+  `systemctl restart sca-agent@N`, roll the public key out to the targets, then remove the old key.
+- **Retire YubiKeys:** remove the `yubikey` line from the level configs and restart the muxes.
+- **Status:** `systemctl kill -s USR1 sca-mux@N` logs the state of each upstream.
+- **Rollback:** restore `/etc/bash.bashrc` with the YubiKey-only selection; disable
+  `sca-mux@*` and `sca-vtpm-bridge@*`. bash.bashrc already falls back to the YubiKey socket
+  when a mux socket is missing.
+
+## Pitfalls (found while building this)
+
+1. **OpenSSH `ssh-agent` answers only its own uid (and root).** Group permissions on the
+   socket are not enough. Hence the backend agent runs as the level's tunnel user.
+2. **sshd refuses Unix-socket forwarding** when `AllowTcpForwarding no` or `PermitOpen none`
+   is set. Enabling it would also allow TCP forwarding, so the backend uses a forced
+   `socat` command instead of `ssh -L`.
+3. **`ForceCommand` runs through the login shell**: a `nologin` shell breaks it.
+4. **A `Match` block in a `sshd_config.d` file ends at the end of that file.**
+5. **`ssh-add -s` loads all tokens of a tpm2-pkcs11 store**: one store per level.
+6. **Key order matters:** ssh offers keys in mux order; every rejected key counts toward the
+   target's `MaxAuthTries`. Keep only a few keys per level.
+7. **Do not print yubikey-agent unit lines or key comments in shared logs:** they can contain
+   card serials.
+
+## Post-quantum keys
+
+`ssh-mldsa44-ed25519` is enabled in OpenSSH 10.6, but TPMs (and swtpm/libtpms) and
+YubiKeys cannot hold ML-DSA keys yet, and TPMs cannot do Ed25519. The mux passes unknown key
+types through, so such a key can later be added as one more upstream. Key exchange in
+OpenSSH 10 is already post-quantum (`mlkem768x25519-sha256`).

@@ -1,0 +1,30 @@
+[Unit]
+Description=SCA agent mux for level %i: YubiKey + vTPM (see sca-server/README.md)
+Wants=sca-vtpm-bridge@%i.service
+After=sca-vtpm-bridge@%i.service yubikey-agent-level%i.service
+
+[Service]
+Type=exec
+User=@SCA_MUX_USER_PREFIX@%i
+Group=@SCA_LEVEL_GROUP_PREFIX@%i
+RuntimeDirectory=sca-mux/level-%i
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 -I /usr/local/lib/sca-mux/sshagentmux.py --listen /run/sca-mux/level-%i/agent.sock --socket-mode 0660 --config /etc/sca-mux/level-%i.conf --log-signs
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

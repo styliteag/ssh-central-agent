@@ -1,0 +1,39 @@
+#!/bin/bash
+# Forced/remote command of the sca client: "ssh -L ... <key-server> ragent <info>".
+# Keeps the session (and so the forwarded agent socket) open and logs start/stop.
+# The command word "ragent" is a wire contract: the client matches " ragent " in its process cleanup.
+
+RLOG=/var/log/ragent.log
+INFO=$*
+MYPID=$$
+
+log()
+{
+	logger -p auth.info -i --id "ragent-$MYPID" "$1"
+	echo "$1" >> "$RLOG"
+}
+
+cleanup()
+{
+	echo "bye"
+	log "$LOGNAME:$MYPID:$INFO::$SSHPORT:::::stop"
+	exit 1
+}
+trap cleanup EXIT SIGINT SIGTERM
+
+SSHIP=$(echo "$SSH_CONNECTION" | cut -d " " -f1)
+SSHPORT=$(echo "$SSH_CONNECTION" | cut -d " " -f4)
+
+log "$LOGNAME:$MYPID:$INFO:$SSHPORT:$SSHIP:::::start"
+log "$LOGNAME:$MYPID:$INFO:$SSH_AUTH_SOCK:$SSH_CLIENT:$SSH_CONNECTION:$SSH_TTY:::info"
+log "$LOGNAME:$MYPID:$INFO:$SCA_LEVEL:$SCA_NOLEVEL::::::info2"
+
+echo "$*"
+shopt -s huponexit
+
+# Print a dot every minute: the write fails once the client is gone, which ends the loop.
+while :
+do
+	echo -n "."
+	sleep 1m
+done

@@ -1,0 +1,31 @@
+# Add to /etc/bash.bashrc on the key server (before any "[ -z "$PS1" ] && return").
+# Links ~/yubikey-agent.sock (the path the sca client forwards) to the agent of the chosen level.
+# SCA agent selection:
+# without SCA_LEVEL use the highest level the user may access; SCA_LEVEL must be 1, 2 or 3.
+if [ -z "$SCA_NOLEVEL" ] && [ -z "$SSH_AUTH_SOCK" ] ; then
+  SAS=
+  case "$SCA_LEVEL" in
+    1|2|3) SAS=/run/yubikey-agent/yubikey-agent-level$SCA_LEVEL.sock ;;
+    "")    for i in 3 2 1 ; do
+             if [ -r /run/yubikey-agent/yubikey-agent-level$i.sock ] && [ -w /run/yubikey-agent/yubikey-agent-level$i.sock ] ; then
+               SAS=/run/yubikey-agent/yubikey-agent-level$i.sock ; break
+             fi
+           done ;;
+    *)     [ -t 2 ] && echo "Invalid SCA_LEVEL='$SCA_LEVEL' (use 1, 2 or 3)" >/dev/stderr ;;
+  esac
+  # ADR 0005: prefer the level's agent mux (YubiKey + vTPM keys); fall back to the YubiKey socket.
+  case "$SAS" in
+    /run/yubikey-agent/yubikey-agent-level[123].sock)
+      MUX=${SAS#/run/yubikey-agent/yubikey-agent-level}; MUX=/run/sca-mux/level-${MUX%.sock}/agent.sock
+      if [ -S "$MUX" ] && [ -r "$MUX" ] && [ -w "$MUX" ] ; then SAS=$MUX ; fi ;;
+  esac
+  if [ -n "$SAS" ] && [ -r "$SAS" ] && [ -w "$SAS" ] ; then
+    export SSH_AUTH_SOCK=$SAS
+    ln -sf "$SAS" ~/yubikey-agent.sock
+    ln -sf "$SAS" /tmp/yubikey-agent-$USER.sock
+    [ -t 2 ] && echo "Found yubikey-agent socket: SSH_AUTH_SOCK=$SAS" >/dev/stderr
+  elif [ -n "$SAS" ] ; then
+    [ -t 2 ] && echo "Can not use $SAS (no access)" >/dev/stderr
+  fi
+  unset SAS MUX i
+fi

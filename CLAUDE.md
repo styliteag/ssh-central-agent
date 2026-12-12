@@ -35,6 +35,7 @@ inside `~/.ssh`. Treat every state-changing command accordingly.
 | `templates/*.j2` | **source** | directly |
 | `sca/install.py` (+ `template.py`, `localvars.py`, `fileops.py`) | **source** (installer, replaces the playbook) | directly, mirror `playbook.yml` while it exists |
 | `playbook.yml`, `addhost` | **source** (`playbook.yml` is legacy, must stay output-identical to the installer) | directly |
+| `sca-server/` | **source** (server side: templates, `render.py`, docs; not used by the client) | directly; `config.env` and `out/` are gitignored. Uses `../sshagentmux.py`, no copy |
 | `hosts/*` | **private data**, live-included by `~/.ssh/config` | directly; never commit to this repo |
 | `localvars.yml` | **local config**, gitignored | directly; never commit |
 | `sca.py`, `sca.sh` | **generated** from `templates/sca.py.j2` / `sca.sh.j2` | the template |

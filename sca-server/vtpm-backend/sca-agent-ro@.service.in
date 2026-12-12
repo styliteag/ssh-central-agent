@@ -1,0 +1,29 @@
+[Unit]
+Description=SCA read-only mux in front of the level %i vTPM agent (no add/remove/lock)
+Wants=sca-agent@%i.service
+After=sca-agent@%i.service
+
+[Service]
+Type=exec
+User=@SCA_VTPM_USER_PREFIX@%i
+Group=@SCA_VTPM_GROUP_PREFIX@%i
+RuntimeDirectory=sca-mux-level%i
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /usr/local/lib/sca-mux/sshagentmux.py --listen /run/sca-mux-level%i/agent.sock --socket-mode 0600 --upstream vtpm-l%i=/run/sca-agent-level%i/agent.sock --log-signs
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

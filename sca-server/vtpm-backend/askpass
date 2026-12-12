@@ -1,0 +1,3 @@
+#!/bin/sh
+# Prints the PKCS#11 user PIN from the systemd credential for ssh-add.
+exec cat "$CREDENTIALS_DIRECTORY/userpin"

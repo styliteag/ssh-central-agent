@@ -325,6 +325,9 @@ See [AGENTS.md](AGENTS.md) for detailed documentation including:
 - Debugging guide
 - Multiplexer details (Python only)
 
+The server side (key server with YubiKeys and/or a vTPM backend, per-level agent mux,
+installation) is documented in [sca-server/README.md](sca-server/README.md).
+
 ## macOS Notes
 
 For macOS, you may need to use `/usr/local/bin/ssh-agent` instead of the built-in one:
