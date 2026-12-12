@@ -37,6 +37,8 @@ import queue as Queue
 import time
 import base64
 import json
+import stat
+from collections.abc import Sequence
 import shutil
 
 # Windows named pipe support
@@ -111,80 +113,172 @@ def setup_logging(name, level=logging.DEBUG):
     log.addHandler(handler)
 
 
-class UpstreamSocketThread(threading.Thread):
-    SSH_AGENT_FAILURE = bytearray(struct.pack('> I B', 1, 5))
-    timeout = 30
+# SSH agent protocol reply codes used by the multiplexer
+AGENT_FAILURE = 5
+AGENT_SUCCESS = 6
+AGENT_EXTENSION_FAILURE = 28
+# Same limit as OpenSSH (AGENT_MAX_LEN); a longer message is a protocol error
+AGENT_MAX_MSG_LEN = 256 * 1024
 
-    def __init__(self, socket_path):
+# Control items for the upstream request queue
+_RESET = object()
+_STOP = object()
+
+
+class UpstreamSocketThread(threading.Thread):
+    """
+    One upstream agent. All clients share one connection to it; this thread
+    sends one request at a time and pairs it with its reply.
+
+    The upstream agent may be missing at start or restart at any time. A
+    request then gets SSH_AGENT_FAILURE and a later request reconnects, so
+    one broken agent never takes the multiplexer down.
+    """
+    SSH_AGENT_FAILURE = bytearray(struct.pack('> I B', 1, AGENT_FAILURE))
+    timeout = 30          # seconds for one request (signing can be slow)
+    connect_timeout = 5   # seconds to connect
+
+    def __init__(self, socket_path: str, label: str | None = None,
+                 timeout: float | None = None) -> None:
         super(UpstreamSocketThread, self).__init__()
         self._socket_path = socket_path
-        queue = Queue.Queue()
-
-        if queue is None:
-            queue = Queue.Queue()
-        self._queue = queue
+        self.label = label or socket_path
+        self.name = f"upstream-{self.label}"
+        if timeout:
+            self.timeout = timeout
+        self._queue = Queue.Queue()
         self.daemon = True
         self._sock = None
-        self._retries = 5
-        self._reconnect()
+        self.available: bool | None = None  # None: not tried yet
+        self.last_error = ""
+        try:
+            self._reconnect()
+        except (OSError, RuntimeError) as e:
+            self._mark_down(e)
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self._socket_path
 
-    def forward_request(self, msg):
-        """
-        Called my other thread submitting a request
-        """
+    def submit(self, msg: bytes) -> "Queue.Queue":
+        """Queue a request; the reply arrives on the returned queue."""
         response_queue = Queue.Queue(1)
-        request = (msg, response_queue)
-        self._queue.put(request)
+        self._queue.put((msg, response_queue))
+        return response_queue
 
-        response = response_queue.get(True, self.timeout)
+    def wait(self, response_queue: "Queue.Queue",
+             timeout: float | None = None) -> bytearray:
+        """Wait for the reply of submit(); SSH_AGENT_FAILURE after timeout."""
+        if timeout is None:
+            timeout = self.timeout + self.connect_timeout
+        try:
+            return response_queue.get(True, timeout)
+        except Queue.Empty:
+            if self.available is not False:
+                LOG.warning("Agent %s did not answer within %.0fs",
+                            self.label, timeout)
+            return self.SSH_AGENT_FAILURE
 
-        return response
+    def forward_request(self, msg: bytes,
+                        timeout: float | None = None) -> bytearray:
+        """
+        Called by other threads submitting a request
+        """
+        return self.wait(self.submit(msg), timeout)
 
-    def run(self):
-        # Reuse connection
+    def reset(self) -> None:
+        """Drop the connection; the next request reconnects. Thread-safe."""
+        self._queue.put(_RESET)
+
+    def stop(self) -> None:
+        """Close the connection and end the thread. Thread-safe."""
+        self._queue.put(_STOP)
+
+    def run(self) -> None:
         while True:
-            request_msg, response_queue = self._queue.get()
-            for attempt in range(self._retries):
-                try:
-                    self._sock.sendall(request_msg)
-                    response_msg = self._recv_msg()
-                except socket.error as msg:
-                    LOG.debug("upstream agent error: %s", msg)
-                    for chunk in self._hex_dump_chunks(request_msg):
-                        LOG.debug("upstream agent request: %s" % chunk)
+            item = self._queue.get()
+            if item is _STOP:
+                self._close()
+                return
+            if item is _RESET:
+                self._close()
+                continue
+            request_msg, response_queue = item
+            try:
+                response = self._exchange(request_msg)
+            except Exception as e:  # the thread must never die
+                LOG.error("Agent %s: unexpected error: %s", self.label, e)
+                self._close()
+                response = self.SSH_AGENT_FAILURE
+            response_queue.put(response)
+
+    def _exchange(self, request_msg: bytes) -> bytearray:
+        # A broken connection (agent restarted) is retried once on a new
+        # connection. A timeout is not retried: a hung agent costs one timeout.
+        for attempt in (1, 2):
+            try:
+                if self._sock is None:
                     self._reconnect()
-                else:
-                    response_queue.put(response_msg)
-                    break
+                self._sock.sendall(request_msg)
+                response_msg = self._recv_msg()
+                if response_msg is None:
+                    raise ConnectionError("agent closed the connection")
+            except TimeoutError:
+                self._close()
+                self._mark_down(f"no answer within {self.timeout:.0f}s")
+                return self.SSH_AGENT_FAILURE
+            except (OSError, RuntimeError, ValueError) as e:
+                LOG.debug("upstream agent %s error: %s", self.label, e)
+                for chunk in self._hex_dump_chunks(request_msg):
+                    LOG.debug("upstream agent request: %s" % chunk)
+                self._close()
+                if attempt == 2:
+                    self._mark_down(e)
+                    return self.SSH_AGENT_FAILURE
             else:
-                response_queue.put(self.SSH_AGENT_FAILURE)
+                self._mark_up()
+                return response_msg
+        return self.SSH_AGENT_FAILURE
 
-    def _hex_dump_chunks(self, msg):
-        for i in range(0, len(msg), 16):
-            yield " ".join("{:02x}".format(c) for c in msg[i:i + 16])
+    def _mark_down(self, error: object) -> None:
+        self.last_error = str(error)
+        if self.available is not False:
+            LOG.warning("Agent %s (%s) unavailable: %s",
+                        self.label, self._socket_path, error)
+        self.available = False
 
-    def _reconnect(self):
+    def _mark_up(self) -> None:
+        if self.available is False:
+            LOG.info("Agent %s available again", self.label)
+        self.available = True
+        self.last_error = ""
+
+    def _close(self) -> None:
         if self._sock is not None:
-            self._sock.close()
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
 
-        # Check if this is a Windows named pipe
+    def _hex_dump_chunks(self, msg: bytes):
+        for i in range(0, len(msg), 16):
+            yield " ".join(f"{c:02x}" for c in msg[i:i + 16])
+
+    def _reconnect(self) -> None:
+        self._close()
+
         if sys.platform == "win32" and (
             self._socket_path.startswith("\\\\.\\pipe\\") or
             self._socket_path.startswith("\\\\")
         ):
-            # Windows named pipe
+            # Windows named pipe - need special handling
             if HAS_WIN32:
-                # Use win32pipe for native Windows named pipe support
                 try:
-                    # Convert \\.\pipe\name to proper format
+                    # Open the named pipe
                     pipe_name = self._socket_path
                     if pipe_name.startswith("\\\\.\\pipe\\"):
                         pipe_name = pipe_name[9:]  # Remove \\.\pipe\
-                    
-                    # Open named pipe
+
                     handle = win32file.CreateFile(
                         f"\\\\.\\pipe\\{pipe_name}",
                         win32file.GENERIC_READ | win32file.GENERIC_WRITE,
@@ -194,38 +288,41 @@ class UpstreamSocketThread(threading.Thread):
                         0,
                         None
                     )
-                    # Wrap in a file-like object that works with socket interface
-                    # For now, we'll use a workaround with a custom socket wrapper
-                    # Note: This is a simplified implementation
                     self._sock = _WindowsNamedPipeSocket(handle)
                 except Exception as e:
-                    LOG.error("Failed to connect to Windows named pipe %s: %s", self._socket_path, e)
-                    raise
+                    raise socket.error(f"Failed to connect to Windows named pipe {self._socket_path}: {e}")
             else:
-                # Fallback: try to use socket with special Windows handling
-                # Windows OpenSSH named pipes can sometimes be accessed via TCP localhost
-                # This is a workaround - proper support requires pywin32
-                LOG.warning("Windows named pipe support requires pywin32. Install with: pip install pywin32")
-                raise socket.error("Windows named pipe support requires pywin32")
+                raise socket.error("Windows named pipe support requires pywin32 (pip install pywin32)")
         else:
             # Unix socket
             if not hasattr(socket, 'AF_UNIX'):
                 raise socket.error("Unix sockets not supported on this platform")
-            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._sock.connect(self._socket_path)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.connect_timeout)
+            try:
+                sock.connect(self._socket_path)
+            except OSError:
+                sock.close()
+                raise
+            sock.settimeout(self.timeout)
+            self._sock = sock
 
-    def _recv_msg(self):
+    def _recv_msg(self) -> bytearray | None:
+        """Read one agent message; None if the agent closed the connection."""
         msg_length = 4
         msg_buffer = bytearray()
 
         while len(msg_buffer) < msg_length:
             chunk = self._sock.recv(msg_length - len(msg_buffer))
             if not chunk:
-                return
+                return None
             msg_buffer.extend(chunk)
 
             if msg_length == 4 and len(msg_buffer) == 4:
-                msg_length = 4 + struct.unpack('> I', msg_buffer)[0]
+                body_length = struct.unpack('> I', msg_buffer)[0]
+                if body_length > AGENT_MAX_MSG_LEN:
+                    raise ValueError(f"agent message too long ({body_length} bytes)")
+                msg_length = 4 + body_length
 
         return msg_buffer
 
@@ -499,7 +596,10 @@ class BaseAgentRequestHandler(socketserver.BaseRequestHandler):
 
                 msg_buffer.extend(chunk)
                 if msg_length == 4 and len(msg_buffer) == 4:
-                    msg_length = 4 + struct.unpack('> I', msg_buffer)[0]
+                    body_length = struct.unpack('> I', msg_buffer)[0]
+                    if body_length > AGENT_MAX_MSG_LEN:
+                        raise ValueError("client message too long ({} bytes)".format(body_length))
+                    msg_length = 4 + body_length
 
             yield msg_buffer
 
@@ -586,402 +686,304 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
     """
     Handle a single SSH agent session
     """
+    SSH_AGENT_FAILURE = UpstreamSocketThread.SSH_AGENT_FAILURE
 
-    def setup(self):
+    def setup(self) -> None:
         self._identity_map = {}
         self._keys_cache = {}  # Cache key info for sign requests
-        # self.fetch_peer_info()
-        # Deny connections from other users
-        # if self.peer_uid != os.getuid():
-        #    raise RuntimeError("Connection from uid {} denied.".format(
-        #                       self.peer_uid))
+        self.peer = self._peer_description()
 
-    def handle(self):
+    def _peer_description(self) -> str:
+        """'user (pid N)' of the connected client where the OS tells us."""
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is None:
+            return ""
+        try:
+            creds = self.request.getsockopt(socket.SOL_SOCKET, so_peercred,
+                                            self.PEERCRED_STRUCT.size)
+            pid, uid, _gid = self.PEERCRED_STRUCT.unpack(creds)
+        except (OSError, struct.error):
+            return ""
+        try:
+            import pwd
+            user = pwd.getpwuid(uid).pw_name
+        except (ImportError, KeyError):
+            user = f"uid {uid}"
+        return f"{user} (pid {pid})"
+
+    def handle(self) -> None:
         """
         Handle a single SSH agent session
         """
-        for request in self._each_msg():
+        try:
+            for request in self._each_msg():
+                self.request.sendall(self._dispatch(request))
+        except (TimeoutError, ConnectionError) as e:
+            LOG.debug("client %s disconnected: %s", self.peer, e)
+        except ValueError as e:
+            LOG.warning("Dropping client %s: %s", self.peer or "", e)
+        except OSError as e:
+            LOG.debug("client %s connection error: %s", self.peer, e)
+
+    def _dispatch(self, request: bytearray) -> bytearray:
+        """Answer one request; any error becomes SSH_AGENT_FAILURE."""
+        try:
             r_len, r_type = struct.unpack_from('> I B', request)
-            LOG.debug(msg="request: type:{} len:{}".format(r_type, r_len))
+        except struct.error:
+            return self.SSH_AGENT_FAILURE
+        LOG.debug(msg=f"request: type:{r_type} len:{r_len}")
+        try:
             if r_type == self.SSH2_AGENTC_REQUEST_IDENTITIES:
                 LOG.debug(msg="SSH2_AGENTC_REQUEST_IDENTITIES")
-                response = self._merge_identities(request)
-            elif r_type == self.SSH2_AGENTC_EXTENSION:
+                return self._merge_identities(request)
+            if r_type == self.SSH2_AGENTC_EXTENSION:
                 LOG.debug(msg="SSH2_AGENTC_EXTENSION")
-                response = self._handle_extension(request)
-            elif r_type == self.SSH2_AGENTC_SIGN_REQUEST:
+                return self._handle_extension(request)
+            if r_type == self.SSH2_AGENTC_SIGN_REQUEST:
                 LOG.debug(msg="SSH2_AGENTC_SIGN_REQUEST")
-                
-                # Parse the sign request according to SSH agent protocol
-                # Format: byte(type) + string(key_blob) + string(data) + uint32(flags)
-                try:
-                    offset = 5  # Skip message length and type
-                    
-                    # Extract key blob
-                    key_blob_len = struct.unpack_from('> I', request, offset)[0]
-                    offset += 4
-                    key_blob = request[offset:offset + key_blob_len]
-                    offset += key_blob_len
-                    
-                    # Extract data to be signed
-                    data_len = struct.unpack_from('> I', request, offset)[0]
-                    offset += 4
-                    data = request[offset:offset + data_len]
-                    offset += data_len
-                    
-                    # Extract flags if present
-                    flags = 0
-                    if offset + 4 <= len(request):
-                        flags = struct.unpack_from('> I', request, offset)[0]
-                    
-                    # Get key information from cache or analyze now
-                    hex_blob = ''.join('{:02x}'.format(b) for b in key_blob)
-                    key_info = self._keys_cache.get(hex_blob)
-                    if not key_info:
-                        try:
-                            key_info = self._extract_key_info(key_blob)
-                        except:
-                            # Fallback to simple extraction
-                            key_info = self._extract_key_info_simple(key_blob)
-                    
-                    # Determine which agent to use
-                    agent = self._identity_map.get(hex_blob)
-                    if agent is None:
-                        LOG.error("SSH_AGENT_ERROR: %s", json.dumps({
-                            "operation": "sign_request_error",
-                            "error": "key_not_found",
-                            "sha256_fingerprint": key_info.get("sha256_fingerprint", ""),
-                            "key_type": key_info.get("key_type", "unknown")
-                        }, separators=(',', ':')))
-                        # Return failure response
-                        response = UpstreamSocketThread.SSH_AGENT_FAILURE
-                    else:
-                        agent_name = "default" if agent == self.server.default_agent else "alternate"
-                        
-                        # Log detailed sign request information
-                        log_data = {
-                            "operation": "sign_request",
-                            "agent": agent_name,
-                            "key_type": key_info.get("key_type", "unknown"),
-                            "key_size": key_info.get("key_size", 0),
-                            "sha256_fingerprint": key_info.get("sha256_fingerprint", ""),
-                            "data_length": data_len,
-                            "flags": flags,
-                            "username": key_info.get("username"),
-                            "hostname": key_info.get("hostname")
-                        }
-                        
-                        # Add curve info for ECDSA keys
-                        if "curve" in key_info:
-                            log_data["curve"] = key_info["curve"]
-                        
-                        # Add flag interpretation
-                        flag_info = []
-                        if flags & 0x01:  # SSH_AGENT_RSA_SHA2_256
-                            flag_info.append("RSA_SHA2_256")
-                        if flags & 0x02:  # SSH_AGENT_RSA_SHA2_512
-                            flag_info.append("RSA_SHA2_512")
-                        if flag_info:
-                            log_data["flag_names"] = flag_info
-                        
-                        # Create human-readable log message with better key identification
-                        key_desc = f"{key_info.get('key_type', 'unknown')}"
-                        if key_info.get('key_size', 0) > 0:
-                            key_desc += f" {key_info['key_size']}-bit"
-                        
-                        # Get user info from comment 
-                        user_info = ""
-                        if key_info.get("comment"):
-                            comment = key_info["comment"]
-                            # Clean up comment if it's in bytearray format
-                            if isinstance(comment, str) and comment.startswith('bytearray(b\'') and comment.endswith('\')'):
-                                comment = comment[12:-2]  # Remove bytearray(b' and ')
-                            user_info = f" ({comment})"
-                        elif key_info.get("username") and key_info.get("hostname"):
-                            user_info = f" ({key_info['username']}@{key_info['hostname']})"
-                        
-                        LOG.debug("Sign: %s key from %s agent%s", 
-                                 key_desc, agent_name, user_info)
-                        
-                        # Forward request to appropriate agent
-                        response = agent.forward_request(request)
-                        
-                        # Log response info
-                        if response and len(response) > 4:
-                            response_type = struct.unpack_from('> B', response, 4)[0]
-                            success = response_type != 5  # SSH_AGENT_FAILURE = 5
-                            
-                            if not success:
-                                LOG.warning("SSH sign failed for %s key from %s agent", 
-                                           key_info.get("key_type", "unknown"), agent_name)
-                        
-                except Exception as e:
-                    LOG.error("SSH_AGENT_ERROR: %s", json.dumps({
-                        "operation": "sign_request_parse_error",
-                        "error": str(e),
-                        "request_length": len(request)
-                    }, separators=(',', ':')))
-                    response = UpstreamSocketThread.SSH_AGENT_FAILURE
-            else:
-                LOG.debug(msg="Unknown request type: {}".format(r_type))
+                return self._handle_sign(request)
+        except Exception as e:
+            LOG.error("SSH_AGENT_ERROR: %s", json.dumps({
+                "operation": "request_error",
+                "request_type": r_type,
+                "error": str(e),
+            }, separators=(',', ':')))
+            return self.SSH_AGENT_FAILURE
+        # Adding, removing and locking keys is not possible through the mux
+        LOG.debug(msg=f"Unsupported request type: {r_type}")
+        return self.SSH_AGENT_FAILURE
 
-            self.request.sendall(response)
+    def _handle_sign(self, request: bytearray) -> bytearray:
+        # Format: byte(type) + string(key_blob) + string(data) + uint32(flags)
+        offset = 5  # Skip message length and type
+        key_blob_len = struct.unpack_from('> I', request, offset)[0]
+        offset += 4
+        key_blob = request[offset:offset + key_blob_len]
+        offset += key_blob_len
+        data_len = struct.unpack_from('> I', request, offset)[0]
+        offset += 4 + data_len
+        flags = 0
+        if offset + 4 <= len(request):
+            flags = struct.unpack_from('> I', request, offset)[0]
 
-    def _merge_identities(self, request):
+        hex_blob = bytes(key_blob).hex()
+        agent = self._identity_map.get(hex_blob)
+        if agent is None:
+            # Client signs without listing first, or keys changed: list again
+            self._merge_identities(bytearray(struct.pack(
+                '> I B', 1, self.SSH2_AGENTC_REQUEST_IDENTITIES)))
+            agent = self._identity_map.get(hex_blob)
+
+        key_info = self._keys_cache.get(hex_blob)
+        if not key_info:
+            try:
+                key_info = self._extract_key_info(key_blob)
+            except Exception:
+                key_info = self._extract_key_info_simple(key_blob)
+
+        if agent is None:
+            LOG.error("SSH_AGENT_ERROR: %s", json.dumps({
+                "operation": "sign_request_error",
+                "error": "key_not_found",
+                "sha256_fingerprint": self._key_digest_sha256(key_blob),
+                "key_type": key_info.get("key_type", "unknown")
+            }, separators=(',', ':')))
+            return self.SSH_AGENT_FAILURE
+
+        key_desc = "{}".format(key_info.get('key_type', 'unknown'))
+        if key_info.get('key_size', 0) > 0:
+            key_desc += " {}-bit".format(key_info['key_size'])
+        user_info = ""
+        if key_info.get("comment"):
+            user_info = " ({})".format(key_info["comment"])
+        flag_names = []
+        if flags & 0x02:
+            flag_names.append("RSA_SHA2_256")
+        if flags & 0x04:
+            flag_names.append("RSA_SHA2_512")
+        LOG.debug("Sign: %s key from %s agent%s%s", key_desc, agent.label,
+                  user_info, " [{}]".format(",".join(flag_names)) if flag_names else "")
+
+        response = agent.forward_request(request)
+
+        success = len(response) > 4 and response[4] != AGENT_FAILURE
+        if self.server.log_signs:
+            LOG.info("Sign %s: %s key%s via %s agent for %s",
+                     "ok" if success else "FAILED", key_desc, user_info,
+                     agent.label, self.peer or "unknown client")
+        elif not success:
+            LOG.warning("SSH sign failed for %s key from %s agent",
+                        key_info.get("key_type", "unknown"), agent.label)
+        return response
+
+    def _merge_identities(self, request: bytearray) -> bytearray:
         """
         Gather identities from all upstream agents and merge into a single
         response, keep track of where we found each identity
         """
-        LOG.debug("DEBUG: _merge_identities called")
-        
-        # On first request, do startup key discovery using this handler
-        if not self.server.startup_keys_discovered:
-            self.server.startup_keys_discovered = True
-            self._discover_startup_keys()
-        
+        agents = list(self.server.agents())
+        # Ask all agents at once, so a slow agent does not delay the others
+        pending = [(agent, agent.submit(request)) for agent in agents]
+        deadline = time.monotonic() + self.server.list_timeout
+
         identities = []
-        agent_counts = {}
-        
-        for agent in self.server.agents():
-            response = agent.forward_request(request)
-            agent_name = "default" if agent == self.server.default_agent else "alternate"
-            agent_identities = []
-            
-            LOG.debug("DEBUG: Processing agent %s", agent_name)
-            
-            identities_list = list(self._parse_identities(response))
-            LOG.debug("DEBUG: Found %d identities from %s agent", len(identities_list), agent_name)
+        identity_map = {}
+        counts = []
+        for agent, response_queue in pending:
+            response = agent.wait(response_queue,
+                                  max(0.0, deadline - time.monotonic()))
+            try:
+                identities_list = list(self._parse_identities(response))
+            except struct.error as e:
+                LOG.warning("Agent %s sent a malformed key list: %s", agent.label, e)
+                identities_list = []
 
+            count = 0
             for key_blob, key_comment in identities_list:
-                try:
-                    # Use simple key information extraction
-                    key_info = self._extract_key_info_simple(key_blob, key_comment)
-                    
-                    # Record where each identity came from
-                    try:
-                        hex_blob = ''.join('{:02x}'.format(b) for b in key_blob)
-                    except Exception as e:
-                        LOG.debug("DEBUG: hex_blob creation failed: %s", str(e))
-                        # Fallback if hex conversion fails
-                        hex_blob = str(hash(str(key_blob)))[:16]
-                    if hex_blob in self._identity_map and \
-                            self._identity_map[hex_blob] != agent:
-                        LOG.error("Identity collision: %s found in both %s and %s agents", 
-                                  key_info.get('sha256_fingerprint', 'unknown'), agent_name, 
-                                  "default" if self._identity_map[hex_blob] == self.server.default_agent else "alternate")
+                hex_blob = bytes(key_blob).hex()
+                if hex_blob in identity_map:
+                    # The same key in two agents: offer it once, sign with the first
+                    LOG.debug("Key in %s agent already offered by %s agent",
+                              agent.label, identity_map[hex_blob].label)
+                    continue
+                identity_map[hex_blob] = agent
+                key_info = self._extract_key_info_simple(key_blob, key_comment)
+                self._keys_cache[hex_blob] = key_info
+                self._log_new_key(hex_blob, key_info, agent)
+                identities.append((key_blob, key_comment))
+                count += 1
+            counts.append((agent.label, count))
 
-                    self._identity_map[hex_blob] = agent
-                    
-                    # Store key info for later use in sign requests
-                    self._keys_cache[hex_blob] = key_info
-                    
-                    # Log individual key discovery (only once per server session, skip if already logged on startup)
-                    key_fingerprint = hex_blob[:16]  # Use hex blob as fingerprint
-                    if key_fingerprint not in self.server.logged_keys and "startup_logged" not in self.server.logged_keys:
-                        self.server.logged_keys.add(key_fingerprint)
-                        
-                        key_desc = f"{key_info.get('key_type', 'unknown')}"
-                        
-                        user_info = ""
-                        if key_info.get("comment"):
-                            user_info = f"({key_info['comment']})"
-                        
-                        LOG.debug("DEBUG: About to log key discovery")
-                        LOG.info("Found %s key in %s agent %s", key_desc, agent_name, user_info)
-                        LOG.debug("DEBUG: Logged key discovery")
-                    
-                    agent_identities.append(key_info)
-                    
-                except Exception as e:
-                    # If key analysis fails, fall back to basic logging
-                    LOG.debug("Key analysis failed for identity: %s", str(e))
-                    
-                    # Ensure key_blob is bytes for hex conversion
-                    if isinstance(key_blob, str):
-                        blob_bytes = key_blob.encode('latin1')
-                    else:
-                        blob_bytes = key_blob
-                    hex_blob = ''.join('{:02x}'.format(b) for b in blob_bytes)
-                    self._identity_map[hex_blob] = agent
-                    
-                    # Try to at least get the key type from the blob
-                    try:
-                        if len(key_blob) >= 4:
-                            key_type_len = struct.unpack('>I', key_blob[0:4])[0]
-                            if len(key_blob) >= 4 + key_type_len:
-                                key_type = key_blob[4:4+key_type_len].decode('ascii')
-                                
-                                # Try to get comment info too
-                                comment_str = ""
-                                if key_comment:
-                                    try:
-                                        if isinstance(key_comment, (bytes, bytearray)):
-                                            comment_str = key_comment.decode('utf-8')
-                                        else:
-                                            comment_str = str(key_comment)
-                                    except:
-                                        comment_str = ""
-                                
-                                # Log the fallback discovery (only once per key, skip if already logged on startup)
-                                key_id = f"{agent_name}_{key_type}_{blob_bytes[:4].hex()}"
-                                if key_id not in self.server.logged_keys and "startup_logged" not in self.server.logged_keys:
-                                    self.server.logged_keys.add(key_id)
-                                    # Clean up comment display
-                                    if comment_str:
-                                        # Extract user@host from comment if possible
-                                        if '@' in comment_str and not comment_str.startswith('bytearray'):
-                                            user_info = f" ({comment_str})"
-                                        elif comment_str.startswith('bytearray(b\'') and comment_str.endswith('\')'):
-                                            # Parse bytearray format
-                                            clean_comment = comment_str[12:-2]  # Remove bytearray(b' and ')
-                                            user_info = f" ({clean_comment})"
-                                        else:
-                                            user_info = f" ({comment_str})"
-                                    else:
-                                        user_info = ""
-                                    LOG.info("Found %s key in %s agent %s", 
-                                            key_type, agent_name, user_info)
-                                
-                                # Store fallback key info for later use
-                                fallback_key_info = {
-                                    "key_type": key_type,
-                                    "key_size": 0,
-                                    "comment": comment_str
-                                }
-                                self._keys_cache[hex_blob] = fallback_key_info
-                                agent_identities.append({"key_type": key_type})
-                            else:
-                                key_id = f"{agent_name}_unknown_{hex_blob[:8]}"
-                                if key_id not in self.server.logged_keys and "startup_logged" not in self.server.logged_keys:
-                                    self.server.logged_keys.add(key_id)
-                                    LOG.info("Found unknown key in %s agent (truncated blob)", agent_name)
-                                agent_identities.append({"key_type": "unknown"})
-                        else:
-                            key_id = f"{agent_name}_unknown_{hex_blob[:8]}"
-                            if key_id not in self.server.logged_keys and "startup_logged" not in self.server.logged_keys:
-                                self.server.logged_keys.add(key_id)
-                                LOG.info("Found unknown key in %s agent (short blob)", agent_name)
-                            agent_identities.append({"key_type": "unknown"})
-                    except Exception as e2:
-                        key_id = f"{agent_name}_unknown_{hex_blob[:8]}"
-                        if key_id not in self.server.logged_keys and "startup_logged" not in self.server.logged_keys:
-                            self.server.logged_keys.add(key_id)
-                            LOG.info("Found unknown key in %s agent (parse error: %s)", agent_name, str(e2))
-                        agent_identities.append({"key_type": "unknown"})
-                
-                # Always add the identity regardless of analysis success
-                identity = (key_blob, key_comment)
-                identities.append(identity)
-
-            agent_counts[agent_name] = len(agent_identities)
-            
-            # Summary logging removed for cleaner output
-
-        # Log summary only on first call or when counts change
-        default_count = agent_counts.get("default", 0)
-        alternate_count = agent_counts.get("alternate", 0)
-        total_count = len(identities)
-        
-        summary_key = (total_count, default_count, alternate_count)
-        if self.server.last_summary != summary_key:
-            self.server.last_summary = summary_key
-            LOG.info("Agent: %d identities available (%d default, %d alternate)", 
-                     total_count, default_count, alternate_count)
-
+        self._identity_map = identity_map
+        self._log_summary(len(identities), counts)
         return self._build_identities_answer(identities)
 
-    def _handle_extension(self, request):
-        return self.server.default_agent.forward_request(request)
-    
-    def _discover_startup_keys(self):
+    def _log_new_key(self, hex_blob: str, key_info: dict,
+                     agent: "UpstreamSocketThread") -> None:
+        key_id = f"{agent.label}:{hex_blob[-32:]}"
+        with self.server.state_lock:
+            if key_id in self.server.logged_keys:
+                return
+            self.server.logged_keys.add(key_id)
+        user_info = " ({})".format(key_info["comment"]) if key_info.get("comment") else ""
+        LOG.info("Found %s key in %s agent%s",
+                 key_info.get('key_type', 'unknown'), agent.label, user_info)
+
+    def _log_summary(self, total: int, counts: list) -> None:
+        labels = [label for label, _ in counts]
+        if labels == ["default", "alternate"]:
+            summary = f"Agent: {total} identities available ({counts[0][1]} default, {counts[1][1]} alternate)"
+        else:
+            summary = "Agent: {} identities available ({})".format(
+                total, ", ".join(f"{n} {label}" for label, n in counts))
+        with self.server.state_lock:
+            if self.server.last_summary == summary:
+                return
+            self.server.last_summary = summary
+        LOG.info(summary)
+
+    def _handle_extension(self, request: bytearray) -> bytearray:
         """
-        Discover and log all available keys on startup
+        Send an extension request (e.g. session-bind@openssh.com) to all
+        agents; return the first reply that is not a failure.
         """
-        try:
-            # Create a REQUEST_IDENTITIES message to query agents
-            request_identities_msg = bytearray(struct.pack('> I B', 1, 11))  # SSH2_AGENTC_REQUEST_IDENTITIES = 11
-            
-            total_keys = 0
-            agent_counts = {}
-            
-            for agent in self.server.agents():
-                agent_name = "default" if agent == self.server.default_agent else "alternate"
-                agent_keys = 0
-                
-                # Try to query the agent
-                try:
-                    response = agent.forward_request(request_identities_msg)
-                    
-                    # Parse identities using the existing method
-                    identities_list = list(self._parse_identities(response))
-                    
-                    for key_blob, key_comment in identities_list:
-                        try:
-                            # Use simple key information extraction
-                            key_info = self._extract_key_info_simple(key_blob, key_comment)
-                            
-                            key_desc = f"{key_info.get('key_type', 'unknown')}"
-                            
-                            user_info = ""
-                            if key_info.get("comment"):
-                                user_info = f" ({key_info['comment']})"
-                            
-                            LOG.info("Found %s key in %s agent%s", key_desc, agent_name, user_info)
-                            agent_keys += 1
-                            total_keys += 1
-                            
-                        except Exception as e:
-                            LOG.debug("Failed to analyze key on startup: %s", str(e))
-                            LOG.info("Found unknown key in %s agent", agent_name)
-                            agent_keys += 1
-                            total_keys += 1
-                    
-                    agent_counts[agent_name] = agent_keys
-                    
-                except Exception as e:
-                    LOG.debug("Failed to query %s agent on startup: %s", agent_name, str(e))
-                    agent_counts[agent_name] = 0
-            
-            # Only log summary if we found keys
-            if total_keys > 0:
-                # Log summary
-                default_count = agent_counts.get("default", 0)
-                alternate_count = agent_counts.get("alternate", 0)
-                LOG.info("Agent: %d identities available (%d default, %d alternate)", 
-                         total_keys, default_count, alternate_count)
-                
-                # Mark all keys as logged so they don't appear again in first request
-                self.server.logged_keys.add("startup_logged")
-                self.server.last_summary = (total_keys, default_count, alternate_count)
-            
-        except Exception as e:
-            LOG.debug("Startup key discovery failed: %s", str(e))
+        pending = [(agent, agent.submit(request)) for agent in self.server.agents()]
+        deadline = time.monotonic() + self.server.list_timeout
+        first = None
+        for agent, response_queue in pending:
+            response = agent.wait(response_queue,
+                                  max(0.0, deadline - time.monotonic()))
+            if first is None:
+                first = response
+            if len(response) > 4 and response[4] not in (AGENT_FAILURE,
+                                                         AGENT_EXTENSION_FAILURE):
+                return response
+        return first if first is not None else self.SSH_AGENT_FAILURE
+
 
 class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
-    timeout = 3
+    """
+    Serve the keys of any number of upstream agents on one socket.
 
-    def __init__(self, listening_sock, default_agent_sock,
-                 alternate_agent_sock):
+    The first agent is called "default" and the second "alternate" unless
+    labels are given; further agents are "agent3", "agent4", ...
+    """
+    timeout = 3
+    daemon_threads = True
+    list_timeout = 5  # seconds to wait for key lists and extension replies
+
+    def __init__(self, listening_sock: str, *agent_socks: str,
+                 labels: Sequence[str] | None = None,
+                 timeout: float | None = None,
+                 list_timeout: float | None = None,
+                 log_signs: bool = False) -> None:
+        if not agent_socks:
+            raise ValueError("at least one upstream agent socket is required")
         # XXX BaseServer is an old style class, so we need to explicitly call
         # our parents initializer
         socketserver.ThreadingUnixStreamServer.__init__(
             self, listening_sock, AgentMultiplexerRequestHandler)
 
-        self.default_agent = UpstreamSocketThread(default_agent_sock)
-        self.default_agent.start()
-        self.alternate_agent = UpstreamSocketThread(alternate_agent_sock)
-        self.alternate_agent.start()
-        
-        # Server-wide state to track logged keys across all requests
+        if list_timeout:
+            self.list_timeout = list_timeout
+        self.log_signs = log_signs
+        labels = list(labels or [])
+        self._agents = []
+        for index, agent_sock in enumerate(agent_socks):
+            label = labels[index] if index < len(labels) and labels[index] else \
+                self._default_label(index)
+            agent = UpstreamSocketThread(agent_sock, label=label, timeout=timeout)
+            agent.start()
+            self._agents.append(agent)
+        self.default_agent = self._agents[0]
+        self.alternate_agent = self._agents[1] if len(self._agents) > 1 else None
+
+        # Server-wide state shared by all client threads
+        self.state_lock = threading.Lock()
         self.logged_keys = set()
         self.last_summary = None
-        
-        # Server-wide state will be initialized, startup key discovery will be done on first request
-        self.startup_keys_discovered = False
+
+    @staticmethod
+    def _default_label(index: int) -> str:
+        if index < 2:
+            return ("default", "alternate")[index]
+        return f"agent{index + 1}"
 
     def agents(self):
-        yield self.default_agent
-        yield self.alternate_agent
+        return iter(self._agents)
+
+    def reset_agents(self) -> None:
+        """Drop all upstream connections; they reconnect on the next request."""
+        for agent in self._agents:
+            agent.reset()
+
+    def stop_agents(self) -> None:
+        for agent in self._agents:
+            agent.stop()
+
+    def status(self) -> str:
+        parts = []
+        for agent in self._agents:
+            state = {None: "not used yet", True: "up", False: "DOWN"}[agent.available]
+            if agent.available is False and agent.last_error:
+                state += f" ({agent.last_error})"
+            parts.append(f"{agent.label}={state}")
+        return "Upstream agents: " + ", ".join(parts)
+
+
+def _install_exit_signals() -> None:
+    """Turn SIGTERM/SIGHUP/SIGINT into SystemExit so cleanup code runs."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def _exit(signo, frame):
+        LOG.debug("Signal %s received, exiting", signo)
+        sys.exit(0)
+
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        signo = getattr(signal, name, None)
+        if signo is not None:
+            signal.signal(signo, _exit)
 
 
 def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
@@ -1016,21 +1018,26 @@ def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
         LOG.error("Windows server support not fully implemented")
         LOG.error("The multiplexer server requires Unix sockets or a Windows named pipe server implementation")
         raise NotImplementedError("Windows server support requires additional implementation")
-    
+
     server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket)
 
     # Let parent know the socket is ready
     ready_pipeout.send(sock_path)
     ready_pipeout.close()
 
-    # Startup key discovery will be done on first request when agents are ready
-
-    while check_pid(parent_pid):
-        server.handle_request()
-
-    if sys.platform != "win32":
-        os.unlink(sock_path)
-        os.rmdir(sock_dir)
+    _install_exit_signals()
+    try:
+        while check_pid(parent_pid):
+            server.handle_request()
+    finally:
+        server.server_close()
+        server.stop_agents()
+        if sys.platform != "win32":
+            for remove, path in ((os.unlink, sock_path), (os.rmdir, sock_dir)):
+                try:
+                    remove(path)
+                except OSError:
+                    pass
 
 
 def check_pid(pid):
@@ -1100,6 +1107,201 @@ def socket_working(sock):
         return False
 
 
+# ---------------------------------------------------------------------------
+# Server mode: a long-running multiplexer on a fixed socket (e.g. under
+# systemd) that serves the keys of any number of upstream agents to all
+# users allowed to open the socket.
+# ---------------------------------------------------------------------------
+
+def setup_server_logging(level: int = logging.INFO) -> None:
+    """Log to stderr as a stream (works when stderr is the journal socket)."""
+    log = logging.getLogger()
+    log.setLevel(level)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter(fmt="%(levelname)s %(message)s"))
+    log.addHandler(handler)
+
+
+def parse_upstream_spec(spec: str) -> tuple[str, str]:
+    """'LABEL=PATH' or 'PATH' -> (label, path); label may be ''."""
+    label, sep, path = spec.partition('=')
+    if sep and label and '/' not in label:
+        return label.strip(), path.strip()
+    return "", spec.strip()
+
+
+def read_upstream_config(config_path: str) -> list[tuple[str, str]]:
+    """
+    Read upstream agents from a file: one per line, "LABEL PATH" or "PATH".
+    Empty lines and lines starting with # are ignored.
+    """
+    upstreams = []
+    with open(config_path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith('#'):
+                continue
+            fields = line.split()
+            if len(fields) == 1:
+                upstreams.append(("", fields[0]))
+            elif len(fields) == 2:
+                upstreams.append((fields[0], fields[1]))
+            else:
+                raise ValueError(f"{config_path}:{number}: expected 'LABEL PATH' or 'PATH'")
+    return upstreams
+
+
+def _socket_in_use(path: str) -> bool:
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1)
+    try:
+        probe.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _prepare_listen_path(path: str) -> None:
+    """Remove a stale socket; refuse to touch anything else."""
+    parent = os.path.dirname(path)
+    if not os.path.isdir(parent):
+        raise RuntimeError(f"directory {parent} does not exist")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(st.st_mode):
+        raise RuntimeError(f"{path} exists and is not a socket")
+    if _socket_in_use(path):
+        raise RuntimeError(f"{path} is in use by another process")
+    LOG.info("Removing stale socket %s", path)
+    os.unlink(path)
+
+
+def run_server(listen_path: str, upstreams: Sequence[tuple[str, str]],
+               socket_mode: int = 0o660, socket_group: str | None = None,
+               timeout: float | None = None,
+               list_timeout: float | None = None,
+               log_signs: bool = False) -> int:
+    """
+    Serve the keys of all upstream agents on listen_path until SIGTERM or
+    SIGINT. SIGHUP drops all upstream connections (they reconnect on the
+    next request), SIGUSR1 logs the state of each upstream agent.
+
+    Returns the exit code: 0 after a clean stop, 1 on a runtime error,
+    2 on a configuration error.
+    """
+    if sys.platform == "win32":
+        LOG.error("Server mode needs Unix sockets")
+        return 2
+    if not os.path.isabs(listen_path):
+        LOG.error("Listen path must be absolute: %s", listen_path)
+        return 2
+    if not upstreams:
+        LOG.error("No upstream agents given (use --upstream or --config)")
+        return 2
+    for label, path in upstreams:
+        if not os.path.isabs(path):
+            LOG.error("Upstream path must be absolute: %s", path)
+            return 2
+
+    gid = -1
+    if socket_group:
+        try:
+            import grp
+            gid = grp.getgrnam(socket_group).gr_gid
+        except KeyError:
+            LOG.error("Unknown group: %s", socket_group)
+            return 2
+
+    try:
+        _prepare_listen_path(listen_path)
+    except (RuntimeError, OSError) as e:
+        LOG.error("Cannot use %s: %s", listen_path, e)
+        return 1
+
+    # Create the socket with no access for others; open it up after chown
+    old_umask = os.umask(0o177)
+    try:
+        server = AgentMultiplexer(listen_path, *[path for _, path in upstreams],
+                                  labels=[label or os.path.basename(path)
+                                          for label, path in upstreams],
+                                  timeout=timeout, list_timeout=list_timeout,
+                                  log_signs=log_signs)
+    except OSError as e:
+        LOG.error("Cannot listen on %s: %s", listen_path, e)
+        return 1
+    finally:
+        os.umask(old_umask)
+    listen_inode = os.lstat(listen_path).st_ino
+
+    def _remove_own_socket() -> None:
+        try:
+            if os.lstat(listen_path).st_ino == listen_inode:
+                os.unlink(listen_path)
+        except OSError:
+            pass
+
+    try:
+        if gid != -1:
+            os.chown(listen_path, -1, gid)
+        os.chmod(listen_path, socket_mode)
+    except OSError as e:
+        LOG.error("Cannot set owner/mode of %s: %s", listen_path, e)
+        server.server_close()
+        server.stop_agents()
+        _remove_own_socket()
+        return 1
+
+    stop_event = threading.Event()
+    stop_reason = []
+
+    def _on_stop(signo, frame):
+        stop_reason.append(signal.Signals(signo).name)
+        stop_event.set()
+
+    def _on_reset(signo, frame):
+        LOG.info("SIGHUP: reconnecting all upstream agents")
+        server.reset_agents()
+
+    def _on_status(signo, frame):
+        LOG.info(server.status())
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+    signal.signal(signal.SIGHUP, _on_reset)
+    signal.signal(signal.SIGUSR1, _on_status)
+
+    serve_thread = threading.Thread(target=server.serve_forever,
+                                    kwargs={"poll_interval": 0.5},
+                                    name="mux-server", daemon=True)
+    serve_thread.start()
+    LOG.info("Listening on %s (mode %04o%s) for %d upstream agents: %s",
+             listen_path, socket_mode,
+             f", group {socket_group}" if socket_group else "",
+             len(upstreams),
+             ", ".join(f"{agent.label}={agent}" for agent in server.agents()))
+    LOG.info(server.status())
+
+    exit_code = 0
+    try:
+        while not stop_event.wait(1):
+            if not serve_thread.is_alive():
+                LOG.error("Server loop ended unexpectedly")
+                exit_code = 1
+                break
+    finally:
+        if serve_thread.is_alive():
+            server.shutdown()
+        server.server_close()
+        server.stop_agents()
+        _remove_own_socket()
+        LOG.info("Stopped%s", f" ({stop_reason[0]})" if stop_reason else "")
+    return exit_code
+
+
 def main():
     # fetch alternate socket path from command line
     parser = argparse.ArgumentParser()
@@ -1107,10 +1309,33 @@ def main():
                         help="Start in foreground")
     parser.add_argument('--debug', '-d', action='store_true',
                         help="Enable debug logging")
-    parser.add_argument('--socket', required=True,
+    parser.add_argument('--socket',
                         help='alternative SSH agent socket')
     parser.add_argument('--envname', default="",
                         help='prefix of the ENV variable on stdout')
+    server = parser.add_argument_group(
+        'server mode',
+        'Serve the keys of several agents on one fixed socket until SIGTERM. '
+        'SIGHUP reconnects the upstream agents, SIGUSR1 logs their state.')
+    server.add_argument('--listen', metavar='PATH',
+                        help='listen on PATH (absolute) instead of the client mode')
+    server.add_argument('--upstream', action='append', default=[],
+                        metavar='[LABEL=]PATH',
+                        help='upstream agent socket; repeat for more agents, '
+                             'keys are offered in this order')
+    server.add_argument('--config', metavar='FILE',
+                        help='read upstream agents from FILE, one '
+                             '"LABEL PATH" or "PATH" per line (after --upstream)')
+    server.add_argument('--socket-mode', default='0660', metavar='MODE',
+                        help='octal mode of the listening socket (default 0660)')
+    server.add_argument('--socket-group', metavar='GROUP',
+                        help='group of the listening socket')
+    server.add_argument('--timeout', type=float, default=30, metavar='SEC',
+                        help='seconds an upstream agent may take per request (default 30)')
+    server.add_argument('--list-timeout', type=float, default=5, metavar='SEC',
+                        help='seconds to wait for key lists (default 5)')
+    server.add_argument('--log-signs', action='store_true',
+                        help='log every sign request with key, agent and client user')
 
     args, extra_args = parser.parse_known_args()
 
@@ -1120,6 +1345,28 @@ def main():
     level = logging.INFO
     if args.debug:
         level = logging.DEBUG
+
+    if args.listen:
+        setup_server_logging(level)
+        if extra_args:
+            parser.error(f"unexpected arguments in server mode: {' '.join(extra_args)}")
+        try:
+            socket_mode = int(args.socket_mode, 8)
+        except ValueError:
+            parser.error("--socket-mode must be an octal number, e.g. 0660")
+        upstreams = [parse_upstream_spec(spec) for spec in args.upstream]
+        if args.config:
+            try:
+                upstreams.extend(read_upstream_config(args.config))
+            except (OSError, ValueError) as e:
+                LOG.error("Cannot read %s: %s", args.config, e)
+                sys.exit(2)
+        sys.exit(run_server(args.listen, upstreams, socket_mode=socket_mode,
+                            socket_group=args.socket_group, timeout=args.timeout,
+                            list_timeout=args.list_timeout, log_signs=args.log_signs))
+
+    if not args.socket:
+        parser.error("--socket is required (or --listen for server mode)")
     setup_logging("sshagentmux", level)
 
     LOG.debug("Starting sshagentmux")
@@ -1127,7 +1374,7 @@ def main():
     # use specified socket if SSH_AUTH_SOCK is not present in environment
     sock_path = args.socket
 
-    if socket_working(os.environ['SSH_AUTH_SOCK']):
+    if socket_working(os.environ.get('SSH_AUTH_SOCK', '')):
         if socket_working(args.socket):
             # Both Sockets are working
             LOG.debug("Sockets: %s and %s",
