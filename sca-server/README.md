@@ -37,6 +37,7 @@ migration). The mux takes any number of upstream agents per level.
 | Environment | only `SCA_LEVEL`, `SCA_NOLEVEL` (sshd `AcceptEnv … SCA_*`) |
 | Command word | `ragent` (the client cleans up processes matching `" ragent "`) |
 | Socket path | `/home/<user>/yubikey-agent.sock` (a symlink, the name is historic) |
+| Certificate (optional) | `ssh -o SetEnv=SCA_NOLEVEL=1 sca-key sca-cert` with public keys on stdin → one certificate line on stdout |
 
 ## Security model
 
@@ -76,6 +77,8 @@ Rules that keep the levels apart:
 | `vtpm-backend/sca-agent-ro@.service.in` | read-only mux in front of each backend agent |
 | `vtpm-backend/sshd_config.d/…`, `sca-fwd/…` | tunnel login per level |
 | `../sshagentmux.py` | the mux itself (same file on key server and backend) |
+| `key-server/ca/` | certificate broker, `sca-cert` command, `principals.conf` |
+| `vtpm-backend/ca/`, `sshd_config.d/61-sca-ca.conf.in`, `sca-fwd/authorized_keys-ca.in` | user CA: signer, CA agent, tunnel login |
 
 ## Installation
 
@@ -234,6 +237,111 @@ SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -D    # must fail: "Failed
 - From a client: `sca` shows the keys of the user's level; log in to a target with each key.
 - `journalctl -u sca-mux@N` logs each sign with key, source agent, user and pid.
 
+## SSH user certificates (optional)
+
+With certificates, a target trusts **groups** instead of individual keys. One line per
+target replaces the per-user and per-level keys:
+
+```
+cert-authority,principals="level-3" ecdsa-sha2-nistp384 AAAA… sca-user-ca
+```
+
+`sca` fetches a short-lived certificate (at most 12 h) for the key the user logs in to the
+key server with, stores it in `~/.ssh/scadev-cert.pub` and renews it after 6 h. The
+principals are the user's Unix groups on the key server that are listed in
+`/etc/sca-ca/principals.conf`. Any group works, so customers can be modelled n:n
+(`customer-a`, `customer-b`). The level keys keep working; certificates are an addition.
+
+```
+client: sca ── ssh sca-key sca-cert ──► sca-cert ──► /run/sca-ca/broker.sock (sca-ca-broker)
+                                                        │ SO_PEERCRED → sshd login → journal: login key
+                                                        │ principals = groups ∩ principals.conf
+                                                        └─ ssh (tunnel key) ──► CA host: forced command "sign"
+                                                                                  └─ ssh-keygen -s ca.pub -U → CA agent → vTPM
+```
+
+| Hop | Protection |
+|---|---|
+| Caller | kernel `SO_PEERCRED`; root is refused; 20 requests per user and hour |
+| Key binding | only the key in sshd's "Accepted publickey" journal line of the caller's session is signed; `ExposeAuthInfo` is not used because the user can write that file |
+| Principals | only groups listed in `principals.conf` |
+| Tunnel | own key, `from=<key server>`, pinned host key, forced command, no PTY or forwarding |
+| Signer | validates everything again: ≤12 h, ≤32 principals, allowed key types, no certificate as input; logs each certificate with serial |
+| CA key | in the vTPM of the CA host, used through an ssh-agent that serves only the CA user |
+
+### 7. CA host (vTPM backend)
+
+```sh
+useradd --system --home-dir /var/lib/sca-vtpm/ca --create-home --shell /bin/sh --user-group @SCA_CA_USER@
+mkdir -p /etc/sca-ca /usr/local/libexec/sca-ca /var/lib/sca-ca-state
+chown @SCA_CA_USER@: /var/lib/sca-ca-state
+install -m 0755 vtpm-backend/ca/sign /usr/local/libexec/sca-ca/sign
+# CA key in its own tpm2-pkcs11 store (as @SCA_CA_USER@, TPM2_PKCS11_STORE=/var/lib/sca-vtpm/ca):
+#   tpm2_ptool init / addtoken / addkey --algorithm=ecc384 (PINs into /etc/sca-agent/ca.*, 0600)
+# export the public key into /etc/sca-ca/ca.pub, then:
+install -m 0644 vtpm-backend/ca/cas.conf /etc/sca-ca/cas.conf
+install -m 0644 out/vtpm-backend/ca/sca-ca-agent.service /etc/systemd/system/
+install -m 0644 out/vtpm-backend/sshd_config.d/61-sca-ca.conf /etc/ssh/sshd_config.d/
+systemctl daemon-reload && systemctl enable --now sca-ca-agent
+sshd -t && systemctl reload ssh
+```
+
+The CA public key is **not secret**: it is what the targets get. ECDSA P-384 because a TPM
+cannot hold Ed25519 or ML-DSA keys.
+
+### 8. Key server: broker
+
+```sh
+useradd --system --no-create-home --shell /usr/sbin/nologin --groups systemd-journal sca-ca
+install -d -m 0755 /etc/sca-ca /usr/local/libexec/sca-ca
+ssh-keygen -t ed25519 -N '' -C sca-ca-tunnel -f /etc/sca-ca/tunnel   # root 0600; unit passes it as a credential
+install -m 0644 key-server/ca/principals.conf /etc/sca-ca/principals.conf
+install -m 0755 out/key-server/ca/sca-ca-broker /usr/local/libexec/sca-ca/sca-ca-broker
+install -m 0755 key-server/ca/sca-cert /usr/local/bin/sca-cert
+install -m 0644 key-server/ca/sca-ca-broker.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now sca-ca-broker
+```
+
+On the CA host, put the content of `out/vtpm-backend/sca-fwd/authorized_keys-ca` (with
+`/etc/sca-ca/tunnel.pub` filled in) into `/etc/ssh/sca-fwd/@SCA_CA_USER@`. The broker
+uses the backend host key pinned in `SCA_VTPM_KNOWN_HOSTS`.
+
+Groups: create a Unix group per principal (`groupadd customer-a`), list it in
+`principals.conf`, add users (`gpasswd -a <user> customer-a`). Changes apply to the next
+certificate; nothing needs a restart.
+
+### 9. Targets and verification
+
+Either per account in `authorized_keys` (no sshd change):
+
+```
+cert-authority,principals="level-3,customer-a" <content of ca.pub>
+```
+
+or for the whole host: `TrustedUserCAKeys /etc/ssh/sca-user-ca.pub` plus
+`AuthorizedPrincipalsFile /etc/ssh/principals/%u` (one principal per line).
+`principals=` matches if the certificate has **any** of the listed principals.
+
+Verify as a user who is in a listed group:
+
+```sh
+ssh-add -L | ssh -o SetEnv=SCA_NOLEVEL=1 sca-key sca-cert > /tmp/c.pub && ssh-keygen -L -f /tmp/c.pub
+```
+
+- Another key than the login key, more than 12 h, or a user without a listed group: refused.
+- `journalctl -t sca-ca-sign` on the CA host logs every certificate (serial, identity, principals).
+- On the client, `sca` prints `Got SSH certificate … for <principals> (valid until …)`;
+  `ssh -v <target>` shows `Server accepts key: …scadev-cert.pub ED25519-CERT`.
+
+Notes:
+
+- sshd reads `authorized_keys` and `AuthorizedPrincipalsFile` as the target user: the
+  files must be readable by that user.
+- There is no revocation list yet; the short lifetime limits a stolen certificate. Removing
+  a user from a group takes effect at the next renewal (at most 12 h).
+- For a key file without an agent, ssh needs `IdentityFile` next to `CertificateFile`; the
+  client config sets both.
+
 ## Operations
 
 - **Add a source or change the order:** edit `/etc/sca-mux/level-N.conf`, `systemctl restart sca-mux@N`
@@ -267,3 +375,7 @@ SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -D    # must fail: "Failed
 YubiKeys cannot hold ML-DSA keys yet, and TPMs cannot do Ed25519. The mux passes unknown key
 types through, so such a key can later be added as one more upstream. Key exchange in
 OpenSSH 10 is already post-quantum (`mlkem768x25519-sha256`).
+
+Certificates: the signer accepts hybrid user keys (ML-DSA hybrids such as `ssh-mldsa44-ed25519`)
+and can serve several CAs from `cas.conf`. A PQ CA key (software key, since the TPM cannot
+hold it) can be added once all targets run OpenSSH ≥ 10.6.

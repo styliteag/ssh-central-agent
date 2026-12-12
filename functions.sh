@@ -615,6 +615,98 @@ resolve_key_server() {
              END { if (h != "") { if (h ~ /:/) h = "[" h "]"; print h ":" (p != "" ? p : 22) } }'
 }
 
+# ssh command (without host) that logs in to sca-key with the local key:
+# through the mux socket if it holds the local key, otherwise through the
+# temporary agent or the identity file (build_ssh_cmd)
+key_server_ssh_cmd() {
+    if verify_socket_working "$MUX_SSH_AUTH_SOCK"; then
+        local id_file id_fingerprint
+        id_file=$(find_identity_file)
+        if [ -n "$id_file" ]; then
+            id_fingerprint=$(ssh-keygen -lf "$id_file" 2>/dev/null | awk '{print $2}')
+            if [ -n "$id_fingerprint" ] && SSH_AUTH_SOCK="$MUX_SSH_AUTH_SOCK" ssh-add -l 2>/dev/null | grep -q "$id_fingerprint"; then
+                echo "ssh -a -F $PLAYBOOK_DIR/${SSH_CONFIG_FILE}_single -o IdentityAgent=$MUX_SSH_AUTH_SOCK"
+                return 0
+            fi
+        fi
+    fi
+    build_ssh_cmd
+}
+
+# SSH certificate from the key server (short-lived, principals = groups there).
+# Path from SCA_CERT_FILE; "none" disables it. Failures only log.
+CERT_RENEW_MINUTES=360
+cert_file_path() {
+    local f="${SCA_CERT_FILE:-~/.ssh/scadev-cert.pub}"
+    case "$(echo "$f" | tr '[:upper:]' '[:lower:]')" in
+        ""|none|no|false|off) return 1 ;;
+    esac
+    echo "${f/#\~/$HOME}"
+}
+
+# True when the certificate is missing or older than CERT_RENEW_MINUTES
+cert_needs_renewal() {
+    local f
+    f=$(cert_file_path) || return 1
+    # "command": functions.sh defines its own find() (sca --find)
+    [ -z "$(command find "$f" -mmin -$CERT_RENEW_MINUTES 2>/dev/null)" ]
+}
+
+# ensure_certificate "<ssh command>" <agent socket>... ; the identity file's .pub is offered too
+ensure_certificate() {
+    local ssh_cmd="$1"; shift
+    local f keys sock out err rc cert msg tmp desc
+    # The key server login may use the identity file even when an agent exists
+    local id_file="${IDENTITY_FILE:-$(find_identity_file)}"
+    if ! f=$(cert_file_path); then
+        log_debug "SSH certificate disabled (SCA_CERT_FILE)"
+        return 1
+    fi
+    if ! cert_needs_renewal; then
+        log_debug "SSH certificate $f is recent, not renewed"
+        return 0
+    fi
+    keys=$(
+        for sock in "$@"; do
+            [ -n "$sock" ] && SSH_AUTH_SOCK="${sock/#\~/$HOME}" ssh-add -L 2>/dev/null
+        done
+        [ -n "$id_file" ] && [ -f "$id_file.pub" ] && cat "$id_file.pub"
+    )
+    keys=$(echo "$keys" | grep -E '^(ssh-|ecdsa-|sk-)' | awk '!seen[$0]++' | head -32)
+    if [ -z "$keys" ]; then
+        log_debug "No public keys found to request an SSH certificate"
+        return 1
+    fi
+    log_debug "Requesting SSH certificate with: $ssh_cmd -o \"SetEnv SCA_NOLEVEL=1\" sca-key sca-cert"
+    err=$(mktemp)
+    out=$(echo "$keys" | eval "$ssh_cmd -o \"SetEnv SCA_NOLEVEL=1\" sca-key sca-cert" 2>"$err")
+    rc=$?
+    cert=$(echo "$out" | grep -e '-cert-v01@openssh.com ' | head -1)
+    if [ "$rc" -ne 0 ] || [ -z "$cert" ]; then
+        msg=$(grep -v '^[[:space:]]*$' "$err" | tail -1)
+        rm -f "$err"
+        [ -z "$msg" ] && msg="exit code $rc"
+        case "$msg" in
+            *"no certificate groups"*) log_info "No SSH certificate: you are in no certificate group on the key server" ;;
+            *"not found"*) log_debug "Key server offers no certificates: $msg" ;;
+            *) log_warn "Could not get an SSH certificate: $msg" ;;
+        esac
+        return 1
+    fi
+    rm -f "$err"
+    mkdir -p "$(dirname "$f")"
+    tmp=$(mktemp "$(dirname "$f")/.scadev-cert.XXXXXX") || { log_warn "Could not write the SSH certificate to $f"; return 1; }
+    echo "$cert" > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; log_warn "Could not write the SSH certificate to $f"; return 1; }
+    desc=$(ssh-keygen -L -f "$f" 2>/dev/null | awk '
+        /^[[:space:]]*Valid:/ && / to / { sub(/.* to /, ""); until = $0 }
+        /^[[:space:]]*Principals:/ { p = 1; next }
+        p && /:/ { p = 0 }
+        p && NF { gsub(/^[[:space:]]+/, ""); list = list (list ? ", " : "") $0 }
+        END { if (list) printf "%s (valid until %s)", list, until }')
+    log_success "Got SSH certificate $f${desc:+ for $desc}"
+    return 0
+}
+
 # Determine user security level
 determine_security_level() {
     local ssh_cmd ssh_output ssh_exit_code my_level key_server
@@ -624,39 +716,8 @@ determine_security_level() {
         log_info "Using SCA key server $key_server"
     fi
     
-    # If we have a mux socket with the local key, use it directly
-    # Otherwise, use build_ssh_cmd which will use temp agent or identity file
-    if verify_socket_working "$MUX_SSH_AUTH_SOCK"; then
-        # Check if mux socket has the local key (needed for sca-key connection)
-        IDENTITY_FILE=$(find_identity_file)
-        if [ -n "$IDENTITY_FILE" ]; then
-            local id_fingerprint
-            id_fingerprint=$(ssh-keygen -lf "$IDENTITY_FILE" 2>/dev/null | awk '{print $2}')
-            if [ -n "$id_fingerprint" ]; then
-                if SSH_AUTH_SOCK="$MUX_SSH_AUTH_SOCK" ssh-add -l 2>/dev/null | grep -q "$id_fingerprint"; then
-                    # Mux socket has the local key, use it
-                    ssh_cmd="ssh -a -F $PLAYBOOK_DIR/${SSH_CONFIG_FILE}_single -o IdentityAgent=$MUX_SSH_AUTH_SOCK"
-                    log_debug "Determining security level with mux socket: $ssh_cmd"
-                else
-                    # Mux socket doesn't have local key, use build_ssh_cmd
-                    ssh_cmd=$(build_ssh_cmd)
-                    log_debug "Determining security level with: $ssh_cmd"
-                fi
-            else
-                # Can't get fingerprint, use build_ssh_cmd
-                ssh_cmd=$(build_ssh_cmd)
-                log_debug "Determining security level with: $ssh_cmd"
-            fi
-        else
-            # No identity file, use build_ssh_cmd
-            ssh_cmd=$(build_ssh_cmd)
-            log_debug "Determining security level with: $ssh_cmd"
-        fi
-    else
-        # No mux socket, use build_ssh_cmd
-        ssh_cmd=$(build_ssh_cmd)
-        log_debug "Determining security level with: $ssh_cmd"
-    fi
+    ssh_cmd=$(key_server_ssh_cmd)
+    log_debug "Determining security level with: $ssh_cmd"
     
     ssh_output=$(eval "$ssh_cmd -o \"SetEnv SCA_NOLEVEL=1\" sca-key groups 2>&1")
     ssh_exit_code=$?
@@ -949,6 +1010,7 @@ execute_command_or_shell() {
   elif [ -n "$WAIT" ]; then
     # Wait Mode: Monitor connection and restart if needed
     log_info "WAIT in a Loop and check every $CHECK_SECONDS if the Connection is dead"
+    LAST_CERT_ATTEMPT=$(date +%s)
     while true; do
       # Check if we're intentionally exiting (Ctrl-C, etc.)
       if [ "$SCA_EXITING" == "true" ]; then
@@ -981,6 +1043,13 @@ execute_command_or_shell() {
         exit 255 # Should never be reached
       else
         echo -n "." >&2
+        # Renew the SSH certificate (at most one attempt per CERT_RETRY_SECONDS)
+        if cert_needs_renewal && [ $(( $(date +%s) - ${LAST_CERT_ATTEMPT:-0} )) -gt $CERT_RETRY_SECONDS ]; then
+          LAST_CERT_ATTEMPT=$(date +%s)
+          echo >&2
+          [ -z "$IDENTITY_FILE" ] && IDENTITY_FILE=$(find_identity_file)
+          ensure_certificate "$(key_server_ssh_cmd)" "$SOCKET_TO_CHECK"
+        fi
       fi
       sleep $CHECK_SECONDS
     done
@@ -1077,6 +1146,9 @@ setup_new_connection() {
   patch_jump_aliases
 
   log_success "Successfully started a remote agent at $SCA_SSH_AUTH_SOCK"
+
+  # SSH certificate for the login key (optional; failures only log)
+  ensure_certificate "$(build_ssh_cmd)" "$TEMP_AGENT_SOCK" "$ORG_SSH_AUTH_SOCK"
   
   # Keep temporary agent alive - it will be multiplexed with remote agent
   if [ -n "$TEMP_AGENT_PID" ]; then
@@ -1321,6 +1393,12 @@ use_existing_connection() {
   # This is needed because Ansible might have regenerated the config,
   # or the level might have changed
   patch_jump_aliases
+
+  # Renew the SSH certificate when it is missing or half expired
+  if cert_needs_renewal; then
+    [ -z "$IDENTITY_FILE" ] && IDENTITY_FILE=$(find_identity_file)
+    ensure_certificate "$(key_server_ssh_cmd)" "$TEMP_AGENT_SOCK" "$ORG_SSH_AUTH_SOCK" "$MUX_SSH_AUTH_SOCK"
+  fi
   
   # Keep temporary agent alive - it will be multiplexed with remote agent
   if [ -n "$TEMP_AGENT_PID" ]; then
@@ -1823,6 +1901,7 @@ LEVEL=$MAX_LEVEL            # Maximum security level to try
 REVERSE=0                   # Reverse agent order when multiplexing
 MUX_TYPE="python"           # Multiplexer type: python (default), rust
 CHECK_SECONDS=30            # Seconds between connection checks in wait mode
+CERT_RETRY_SECONDS=600      # Wait mode: retry a failed certificate renewal at most this often
 SHELL_MODE=0                # Output env vars in shell format (like ssh-agent -s)
 
 # Runtime variables

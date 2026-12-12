@@ -52,3 +52,8 @@ remote_username: CHANGE_ME
 
 #sca_auth_sock: /tmp/scadev-agent.sock
 #mux_auth_sock: /tmp/scadev-mux.sock
+
+# SSH certificate from the key server (short-lived, principals = your groups there).
+# sca requests it for the key you log in to the key server with and renews it.
+# Set to "none" to disable.
+#sca_cert_file: ~/.ssh/scadev-cert.pub

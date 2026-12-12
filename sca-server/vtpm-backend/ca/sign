@@ -1,0 +1,171 @@
+#!/usr/bin/python3 -I
+"""
+SCA user-certificate signer. Forced command of the tunnel user
+on the CA host: reads one JSON request on stdin, writes one OpenSSH user
+certificate on stdout. The CA private key stays in the CA ssh-agent (TPM);
+ssh-keygen signs through it (-U).
+
+Request:  {"identity": str, "principals": [str], "public_key": str,
+           "validity_hours": int (optional, default and maximum MAX_HOURS),
+           "ca": str (optional, a name from CA_CONFIG; default: the first CA)}
+
+Several CAs can run side by side (crypto agility, e.g. the TPM-backed ECDSA
+CA now and a hybrid post-quantum CA such as ssh-mldsa44-ed25519 later).
+Response: the certificate line, or "ERROR <reason>" with exit status 1.
+
+The limits below are enforced here, whatever the requester sends.
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import syslog
+import tempfile
+
+# One CA per line: NAME PUBLIC_KEY_FILE AGENT_SOCKET
+CA_CONFIG = "/etc/sca-ca/cas.conf"
+SERIAL_FILE = "/var/lib/sca-ca-state/serial"
+MAX_REQUEST = 16 * 1024
+MAX_HOURS = 12
+MAX_PRINCIPALS = 32
+PRINCIPAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+IDENTITY_RE = re.compile(r"^[A-Za-z0-9@._:+ -]{1,128}$")
+# key type -> minimum bits (0 = fixed size)
+KEY_TYPES = {
+    "ED25519": 0, "ED25519-SK": 0, "ECDSA": 256, "ECDSA-SK": 0, "RSA": 2048,
+    # hybrid post-quantum (OpenSSH >= 10.6 on this host needed to parse them)
+    "MLDSA44-ED25519": 0, "MLDSA87-P384": 0,
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def read_cas() -> dict[str, tuple[str, str]]:
+    cas: dict[str, tuple[str, str]] = {}
+    with open(CA_CONFIG, encoding="utf-8") as f:
+        for line in f:
+            fields = line.split()
+            if not fields or fields[0].startswith("#"):
+                continue
+            if len(fields) != 3:
+                raise ValueError(f"{CA_CONFIG}: expected 'NAME PUBLIC_KEY_FILE AGENT_SOCKET'")
+            cas[fields[0]] = (fields[1], fields[2])
+    if not cas:
+        raise ValueError(f"{CA_CONFIG}: no CA configured")
+    return cas
+
+
+def log(message: str) -> None:
+    syslog.syslog(syslog.LOG_AUTH | syslog.LOG_INFO, message)
+
+
+def read_request() -> dict:
+    data = sys.stdin.buffer.read(MAX_REQUEST + 1)
+    if len(data) > MAX_REQUEST:
+        raise Refused("request too large")
+    try:
+        request = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise Refused("request is not JSON") from None
+    if not isinstance(request, dict):
+        raise Refused("request is not an object")
+    return request
+
+
+def check(request: dict, cas: dict[str, tuple[str, str]]) -> tuple[str, list[str], str, int, str]:
+    identity = request.get("identity")
+    if not isinstance(identity, str) or not IDENTITY_RE.match(identity):
+        raise Refused("bad identity")
+    principals = request.get("principals")
+    if (not isinstance(principals, list) or not principals
+            or len(principals) > MAX_PRINCIPALS
+            or not all(isinstance(p, str) and PRINCIPAL_RE.match(p) for p in principals)):
+        raise Refused("bad principals")
+    hours = request.get("validity_hours", MAX_HOURS)
+    if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= MAX_HOURS:
+        raise Refused(f"validity_hours must be 1..{MAX_HOURS}")
+    public_key = request.get("public_key")
+    if not isinstance(public_key, str) or "\n" in public_key.strip() or len(public_key) > 8192:
+        raise Refused("bad public key")
+    ca = request.get("ca", next(iter(cas)))
+    if not isinstance(ca, str) or ca not in cas:
+        raise Refused("unknown ca")
+    return identity, sorted(set(principals)), public_key.strip(), hours, ca
+
+
+def key_info(path: str) -> tuple[str, str]:
+    """Return (type, fingerprint) of a public key file, refusing other inputs."""
+    result = subprocess.run(["ssh-keygen", "-l", "-f", path], capture_output=True, text=True,
+                            timeout=10, check=False)
+    fields = result.stdout.split()
+    if result.returncode != 0 or len(fields) < 4:
+        raise Refused("not a public key")
+    bits, fingerprint, key_type = int(fields[0]), fields[1], fields[-1].strip("()")
+    if key_type not in KEY_TYPES:
+        raise Refused(f"key type {key_type} not allowed")
+    if bits < KEY_TYPES[key_type]:
+        raise Refused(f"{key_type} key too short")
+    return key_type, fingerprint
+
+
+def next_serial() -> int:
+    fd = os.open(SERIAL_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        text = f.read().strip()
+        serial = (int(text) if text else 0) + 1
+        f.seek(0)
+        f.truncate()
+        f.write(f"{serial}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    return serial
+
+
+def sign(identity: str, principals: list[str], public_key: str, hours: int,
+         ca: str, ca_pub: str, agent_sock: str) -> str:
+    with tempfile.TemporaryDirectory(prefix="sca-ca-") as tmp:
+        key_path = os.path.join(tmp, "user.pub")
+        with open(key_path, "w", encoding="utf-8") as f:
+            f.write(public_key + "\n")
+        key_type, fingerprint = key_info(key_path)
+        serial = next_serial()
+        env = dict(os.environ, SSH_AUTH_SOCK=agent_sock)
+        result = subprocess.run(
+            ["ssh-keygen", "-q", "-s", ca_pub, "-U", "-I", identity, "-n", ",".join(principals),
+             "-V", f"-5m:+{hours}h", "-z", str(serial), key_path],
+            capture_output=True, text=True, timeout=30, env=env, check=False)
+        cert_path = os.path.join(tmp, "user-cert.pub")
+        if result.returncode != 0 or not os.path.exists(cert_path):
+            log(f"sign failed: ca={ca} identity={identity!r} serial={serial} error={result.stderr.strip()!r}")
+            raise Refused("signing failed")
+        log(f"issued: ca={ca} identity={identity!r} serial={serial} principals={','.join(principals)} "
+            f"key={key_type} {fingerprint} validity=-5m:+{hours}h")
+        with open(cert_path, encoding="utf-8") as f:
+            return f.read()
+
+
+def main() -> int:
+    syslog.openlog("sca-ca-sign", syslog.LOG_PID, syslog.LOG_AUTH)
+    try:
+        cas = read_cas()
+        identity, principals, public_key, hours, ca = check(read_request(), cas)
+        ca_pub, agent_sock = cas[ca]
+        sys.stdout.write(sign(identity, principals, public_key, hours, ca, ca_pub, agent_sock))
+        return 0
+    except Refused as e:
+        log(f"refused: {e}")
+        print(f"ERROR {e}")
+        return 1
+    except Exception as e:  # noqa: BLE001 - never leak a traceback to the requester
+        log(f"error: {type(e).__name__}: {e}")
+        print("ERROR internal error")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

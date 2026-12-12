@@ -33,6 +33,13 @@ Match tagged sca-host
 	#ForwardAgent {{ sca_auth_sock }}
 	IdentityAgent {{ mux_auth_sock }}
 	#ForwardAgent {{ mux_auth_sock }}
+	# SSH certificate from the key server (sca renews it; ssh ignores a missing file).
+	# It is issued for the key you log in to the key server with; ssh needs that private
+	# key from the agent or, for a key file, from IdentityFile.
+	CertificateFile {{ sca_cert_file }}
+{% if use_my_ssh_key %}
+	IdentityFile {{ my_ssh_key }}
+{% endif %}
 
     # if both ProxyJump and ProxyCommand are set, ProxyJump wins. ProxyCommand is ignored.
     ###ProxyJump sca-jump_org

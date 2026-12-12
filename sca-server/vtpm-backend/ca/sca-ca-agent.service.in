@@ -1,0 +1,36 @@
+[Unit]
+Description=SCA user CA: ssh-agent with the TPM-backed CA key (serves only its own user)
+ConditionPathExists=/dev/tpmrm0
+After=systemd-udev-settle.service
+
+[Service]
+Type=exec
+User=@SCA_CA_USER@
+Group=sca-ca
+SupplementaryGroups=tss
+RuntimeDirectory=sca-ca-agent
+RuntimeDirectoryMode=0700
+LoadCredential=userpin:/etc/sca-agent/ca.userpin
+Environment=HOME=/var/lib/sca-vtpm/ca
+Environment=TPM2_PKCS11_STORE=/var/lib/sca-vtpm/ca
+Environment=TPM2_PKCS11_TCTI=device:/dev/tpmrm0
+Environment=TPM2_PKCS11_LOG_LEVEL=0
+Environment=SCA_AGENT_SOCK=/run/sca-ca-agent/agent.sock
+ExecStart=/usr/bin/ssh-agent -D -a /run/sca-ca-agent/agent.sock
+ExecStartPost=/usr/local/libexec/sca-agent/load
+Restart=on-failure
+SuccessExitStatus=2
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sca-vtpm/ca
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

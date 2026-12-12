@@ -114,9 +114,22 @@ my_ssh_key: ~/.ssh/id_ed25519_wb
 This key will be:
 - Used for the initial connection to the SCA key server (`sca-key` host)
 - Automatically detected by `find_identity_file()` if no local agent is found
-- Only used for `sca-key`, not for jump hosts (which use the multiplexed agent)
+- Only used for `sca-key`, not for jump hosts (which use the multiplexed agent); on SCA hosts it is set as `IdentityFile` only so that ssh can use the SSH certificate
 
 **Recommendation**: Use a dedicated key for SCA connections (not your default `id_ed25519` or `id_rsa`) to avoid frequent passphrase prompts, since this key is only needed for the initial connection to the SCA system.
+
+### SSH Certificates
+
+`sca/certificate.py` (twin: `ensure_certificate` and helpers in `functions.sh`) asks the key
+server for a short-lived user certificate: `ssh … -o "SetEnv SCA_NOLEVEL=1" sca-key sca-cert`
+with the public keys of the agents and of the identity file on stdin; the server certifies
+only the key the user logged in with. It runs after a new connection, on reuse when the
+file is older than 6 h, and in `--wait` mode (failed attempts at most every
+`CERT_RETRY_SECONDS`). Failures only log. `SCA_CERT_FILE` / `sca_cert_file` sets the path
+(default `~/.ssh/scadev-cert.pub`, `none` disables). `config_match` sets `CertificateFile`
+for `Match tagged sca-host` and, when `my_ssh_key` is set, `IdentityFile`, because ssh needs
+the private key of the certified key (from the agent or the file). Server side:
+`sca-server/README.md`.
 
 ### Adding a New Host
 1.  Create or edit a file in `hosts/`.
@@ -132,6 +145,7 @@ Key environment variables used throughout the system:
 -   `LOCAL_SSH_AUTH_SOCK`: Original SSH agent socket.
 -   `MUX_SSH_AUTH_SOCK`: Multiplexed agent socket.
 -   `SCA_SSH_AUTH_SOCK`: Remote agent socket.
+-   `SCA_CERT_FILE`: SSH certificate file (`none` disables certificates).
 
 ## Security & Debugging
 

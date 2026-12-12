@@ -281,6 +281,22 @@ sca --wait --key=local  # Background monitoring mode
 
 The system uses the built-in Python multiplexer (`sshagentmux.py`) to combine local and remote SSH agents into a single socket. No external multiplexer is supported.
 
+## SSH Certificates
+
+If the key server offers certificates (see [sca-server/README.md](sca-server/README.md#ssh-user-certificates-optional)),
+`sca` fetches one for the key you log in to the key server with and stores it in
+`~/.ssh/scadev-cert.pub` (setting `sca_cert_file`, `none` disables it). The certificate is
+valid for at most 12 hours; `sca` renews it when it is older than 6 hours: on start, when it
+reuses a connection, and in `--wait` mode. Its principals are your groups on the key server,
+so a target can trust a group (`cert-authority,principals="customer-a" …`) instead of keys.
+
+The SCA hosts use it through `CertificateFile` in `config_match` (ssh ignores a missing file).
+Failures only log a warning; the level keys keep working.
+
+```bash
+ssh-keygen -L -f ~/.ssh/scadev-cert.pub   # principals and validity
+```
+
 ## Shell Integration
 
 Add to your `~/.zshrc` or `~/.bashrc`:

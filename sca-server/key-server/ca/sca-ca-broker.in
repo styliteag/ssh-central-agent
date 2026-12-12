@@ -1,0 +1,246 @@
+#!/usr/bin/python3 -I
+"""
+SCA certificate broker on the key server.
+
+Listens on a Unix socket. For each connection it
+  1. identifies the caller by SO_PEERCRED (kernel, cannot be forged),
+  2. finds the caller's SSH login: walks the parent processes up to the
+     root "sshd-session: <user> [priv]" process and reads that process's
+     "Accepted publickey" journal entry (written by root; users cannot
+     forge it), which names the key used to log in,
+  3. accepts only a public key with exactly that fingerprint,
+  4. derives the principals from the caller's Unix groups, limited to the
+     groups listed in PRINCIPALS_CONF,
+  5. asks the signer on the CA host through the tunnel and returns the
+     certificate.
+
+Request (JSON, one per connection):
+  {"public_keys": [str] (or "public_key": str), "validity_hours": int (optional)}
+  Several keys may be sent (e.g. all keys of the client's agent); the one
+  whose fingerprint matches the login key is certified.
+Response: {"certificate": str} or {"error": str}
+"""
+import contextlib
+import grp
+import json
+import os
+import pwd
+import re
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime
+
+LISTEN = "/run/sca-ca/broker.sock"
+PRINCIPALS_CONF = "/etc/sca-ca/principals.conf"
+TUNNEL_KEY = os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/etc/sca-ca"), "tunnel")
+SIGNER = ["/usr/bin/ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes",
+          "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=@SCA_VTPM_KNOWN_HOSTS@",
+          "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes",
+          "-o", "IdentityAgent=none", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR",
+          "-o", "ControlMaster=no", "-o", "ControlPath=none", "-p", "@SCA_VTPM_PORT@"]
+SIGNER_TARGET = "@SCA_CA_USER@@@SCA_VTPM_HOST@"
+MAX_REQUEST = 64 * 1024
+RATE_LIMIT = 20          # requests per uid ...
+RATE_WINDOW = 3600       # ... per this many seconds
+ACCEPTED_RE = re.compile(
+    r"^Accepted publickey for (?P<user>\S+) from \S+ port \d+ ssh2: (?P<type>\S+) (?P<fp>SHA256:\S+)")
+
+_rate: dict[int, list[float]] = {}
+_rate_lock = threading.Lock()
+
+
+class Refused(Exception):
+    pass
+
+
+def log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def proc_status(pid: int) -> tuple[int, int, str]:
+    """Return (ppid, real uid, cmdline) of a process."""
+    with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        stat = f.read()
+    ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+    uid = -1
+    with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("Uid:"):
+                uid = int(line.split()[1])
+                break
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        cmdline = f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    return ppid, uid, cmdline
+
+
+def login_key_fingerprint(pid: int, user: str) -> str:
+    """Fingerprint of the key the caller's SSH session authenticated with."""
+    monitor = None
+    for _ in range(64):
+        if pid <= 1:
+            break
+        ppid, uid, cmdline = proc_status(pid)
+        if uid == 0 and cmdline == f"sshd-session: {user} [priv]":
+            monitor = pid
+            break
+        pid = ppid
+    if monitor is None:
+        raise Refused("not called from an SSH session")
+    result = subprocess.run(
+        ["journalctl", f"_PID={monitor}", "_UID=0", "_COMM=sshd-session", "--no-pager", "-o", "cat"],
+        capture_output=True, text=True, timeout=10, check=False)
+    fingerprint = None
+    for line in result.stdout.splitlines():
+        m = ACCEPTED_RE.match(line)
+        if m and m.group("user") == user:
+            fingerprint = m.group("fp")
+    if fingerprint is None:
+        raise Refused("login key not found (not a public-key login?)")
+    return fingerprint
+
+
+def key_fingerprint(public_key: str) -> str:
+    result = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input=public_key + "\n",
+                            capture_output=True, text=True, timeout=10, check=False)
+    fields = result.stdout.split()
+    if result.returncode != 0 or len(fields) < 2 or "-CERT" in result.stdout:
+        raise Refused("not a public key")
+    return fields[1]
+
+
+def read_principal_map() -> dict[str, str]:
+    """Unix group -> principal. Lines: "GROUP" or "GROUP PRINCIPAL"."""
+    mapping: dict[str, str] = {}
+    with open(PRINCIPALS_CONF, encoding="utf-8") as f:
+        for line in f:
+            fields = line.split("#", 1)[0].split()
+            if fields:
+                mapping[fields[0]] = fields[1] if len(fields) > 1 else fields[0]
+    return mapping
+
+
+def principals_for(user: str, gid: int) -> list[str]:
+    mapping = read_principal_map()
+    groups = {grp.getgrgid(g).gr_name for g in os.getgrouplist(user, gid)}
+    return sorted({mapping[g] for g in groups if g in mapping})
+
+
+def check_rate(uid: int) -> None:
+    now = time.monotonic()
+    with _rate_lock:
+        recent = [t for t in _rate.get(uid, []) if now - t < RATE_WINDOW]
+        if len(recent) >= RATE_LIMIT:
+            raise Refused("too many requests, try again later")
+        recent.append(now)
+        _rate[uid] = recent
+
+
+def ask_signer(request: dict) -> str:
+    result = subprocess.run(SIGNER + ["-i", TUNNEL_KEY, SIGNER_TARGET], input=json.dumps(request),
+                            capture_output=True, text=True, timeout=40, check=False)
+    out = result.stdout.strip()
+    if out.startswith("ERROR "):
+        raise Refused(f"signer: {out[6:]}")
+    if result.returncode != 0 or "-cert-v01@openssh.com " not in out:
+        log(f"signer failed: rc={result.returncode} stderr={result.stderr.strip()[:200]!r}")
+        raise Refused("signer unavailable")
+    return out
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        conn: socket.socket = self.request
+        conn.settimeout(60)
+        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                             struct.calcsize("3i")))
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = f"uid{uid}"
+        try:
+            response = {"certificate": self.issue(conn, pid, uid, user)}
+        except Refused as e:
+            log(f"refused: user={user} pid={pid}: {e}")
+            response = {"error": str(e)}
+        except Exception as e:  # noqa: BLE001 - never leak a traceback to the caller
+            log(f"error: user={user} pid={pid}: {type(e).__name__}: {e}")
+            response = {"error": "internal error"}
+        with contextlib.suppress(OSError):
+            conn.sendall((json.dumps(response) + "\n").encode())
+
+    def issue(self, conn: socket.socket, pid: int, uid: int, user: str) -> str:
+        data = b""
+        while len(data) <= MAX_REQUEST and not data.endswith(b"\n"):
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > MAX_REQUEST:
+            raise Refused("request too large")
+        try:
+            request = json.loads(data)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise Refused("request is not JSON") from None
+        if not isinstance(request, dict):
+            raise Refused("request is not an object")
+        keys = request.get("public_keys", [request.get("public_key")])
+        if (not isinstance(keys, list) or not keys or len(keys) > 32
+                or not all(isinstance(k, str) and k.strip() for k in keys)):
+            raise Refused("public_keys missing")
+        if uid == 0:
+            raise Refused("root gets no certificates")
+        check_rate(uid)
+        login_fp = login_key_fingerprint(pid, user)
+        public_key = None
+        for key in keys:
+            try:
+                if key_fingerprint(key.strip()) == login_fp:
+                    public_key = key.strip()
+                    break
+            except Refused:
+                continue
+        if public_key is None:
+            raise Refused("none of the given public keys is the key used to log in to this session")
+        principals = principals_for(user, pwd.getpwuid(uid).pw_gid)
+        if not principals:
+            raise Refused("no certificate groups for this user")
+        stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        signer_request = {"identity": f"{user}@sca {stamp}", "principals": principals,
+                          "public_key": public_key}
+        if "validity_hours" in request:
+            signer_request["validity_hours"] = request["validity_hours"]
+        certificate = ask_signer(signer_request)
+        log(f"issued: user={user} pid={pid} key={login_fp} principals={','.join(principals)}")
+        return certificate
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def main() -> int:
+    if os.path.exists(LISTEN):
+        os.unlink(LISTEN)
+    old = os.umask(0o111)
+    try:
+        server = Server(LISTEN, Handler)
+    finally:
+        os.umask(old)
+    os.chmod(LISTEN, 0o666)
+    log(f"listening on {LISTEN}, principals from {PRINCIPALS_CONF}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

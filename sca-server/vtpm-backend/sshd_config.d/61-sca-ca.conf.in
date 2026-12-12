@@ -1,0 +1,15 @@
+# SCA user CA signer (see sca-server/README.md): the CA tunnel key from the key server can only run the signer.
+# A Match block ends at the end of this file.
+Match User @SCA_CA_USER@
+    AuthorizedKeysFile /etc/ssh/sca-fwd/%u
+    AuthenticationMethods publickey
+    DisableForwarding yes
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    PermitTTY no
+    X11Forwarding no
+    PermitTunnel no
+    PermitListen none
+    PermitOpen none
+    ForceCommand /usr/local/libexec/sca-ca/sign

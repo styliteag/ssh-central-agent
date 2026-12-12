@@ -28,6 +28,7 @@ import sys
 os.environ["RUSERNAME"] = "{{ remote_username }}"
 os.environ["SCA_SSH_AUTH_SOCK"] = "{{ sca_auth_sock }}"
 os.environ["MUX_SSH_AUTH_SOCK"] = "{{ mux_auth_sock }}"
+os.environ["SCA_CERT_FILE"] = "{{ sca_cert_file }}"
 os.environ["PLAYBOOK_DIR"] = "{{ playbook_dir }}"
 os.environ["SSH_CONFIG_FILE"] = "{{ ssh_config_file }}"
 os.environ["SCA_SCRIPT"] = __file__

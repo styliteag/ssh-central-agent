@@ -58,6 +58,38 @@ def resolve_key_server(playbook_dir: str, ssh_config_file: str) -> Optional[str]
     return f"{host}:{values.get('port', '22')}"
 
 
+def key_server_ssh_cmd(
+    playbook_dir: str,
+    ssh_config_file: str,
+    mux_ssh_auth_sock: str | None = None,
+    temp_agent_sock: str | None = None,
+    use_identity_file: bool = False,
+    identity_file: str | None = None
+) -> list[str]:
+    """
+    ssh command (without host and remote command) that logs in to sca-key
+    with the local key: through the mux socket if it holds the local key,
+    otherwise through the temporary agent or the identity file.
+    """
+    if mux_ssh_auth_sock and verify_socket_working(mux_ssh_auth_sock):
+        # Check if mux socket has the local key (needed for sca-key connection)
+        id_file = find_identity_file()
+        if id_file:
+            id_fingerprint = get_key_fingerprint(id_file)
+            if id_fingerprint and check_key_in_agent(mux_ssh_auth_sock, id_fingerprint):
+                config_path = Path(playbook_dir) / f"{ssh_config_file}_single"
+                return [
+                    "ssh", "-a", "-F", str(config_path),
+                    "-o", f"IdentityAgent={mux_ssh_auth_sock}"
+                ]
+    return build_ssh_cmd(
+        playbook_dir, ssh_config_file,
+        temp_agent_sock=temp_agent_sock,
+        use_identity_file=use_identity_file,
+        identity_file=identity_file
+    )
+
+
 def determine_security_level(
     playbook_dir: str,
     ssh_config_file: str,
@@ -87,34 +119,14 @@ def determine_security_level(
     if key_server:
         log_info(f"Using SCA key server {key_server}")
 
-    # If we have a mux socket with the local key, use it directly
-    # Otherwise, use build_ssh_cmd which will use temp agent or identity file
-    ssh_cmd_list = None
-
-    if mux_ssh_auth_sock and verify_socket_working(mux_ssh_auth_sock):
-        # Check if mux socket has the local key (needed for sca-key connection)
-        id_file = find_identity_file()
-        if id_file:
-            id_fingerprint = get_key_fingerprint(id_file)
-            if id_fingerprint:
-                if check_key_in_agent(mux_ssh_auth_sock, id_fingerprint):
-                    # Mux socket has the local key, use it
-                    config_path = Path(playbook_dir) / f"{ssh_config_file}_single"
-                    ssh_cmd_list = [
-                        "ssh", "-a", "-F", str(config_path),
-                        "-o", f"IdentityAgent={mux_ssh_auth_sock}"
-                    ]
-                    log_debug(f"Determining security level with mux socket: {' '.join(ssh_cmd_list)}")
-
-    if not ssh_cmd_list:
-        # Use build_ssh_cmd which will use temp agent or identity file
-        ssh_cmd_list = build_ssh_cmd(
-            playbook_dir, ssh_config_file,
-            temp_agent_sock=temp_agent_sock,
-            use_identity_file=use_identity_file,
-            identity_file=identity_file
-        )
-        log_debug(f"Determining security level with: {' '.join(ssh_cmd_list)}")
+    ssh_cmd_list = key_server_ssh_cmd(
+        playbook_dir, ssh_config_file,
+        mux_ssh_auth_sock=mux_ssh_auth_sock,
+        temp_agent_sock=temp_agent_sock,
+        use_identity_file=use_identity_file,
+        identity_file=identity_file
+    )
+    log_debug(f"Determining security level with: {' '.join(ssh_cmd_list)}")
 
     # Execute SSH command to get security level
     ssh_cmd_list.extend([

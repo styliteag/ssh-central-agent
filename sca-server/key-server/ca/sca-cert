@@ -1,0 +1,54 @@
+#!/usr/bin/python3 -I
+"""
+sca-cert: get an SSH user certificate for the key you logged in with.
+
+Usage (from your machine):  ssh sca-key sca-cert < ~/.ssh/id_xxx.pub > ~/.ssh/id_xxx-cert.pub
+                            ssh-add -L | ssh sca-key sca-cert > ~/.ssh/scadev-cert.pub
+Several public keys (one per line) may be given; the key you logged in with is certified.
+Optional argument: validity in hours (1-12, default 12).
+The certificate goes to stdout, messages to stderr.
+"""
+import json
+import socket
+import sys
+
+BROKER = "/run/sca-ca/broker.sock"
+
+
+def main() -> int:
+    keys = [line.strip() for line in sys.stdin.read(64 * 1024).splitlines()
+            if line.strip() and not line.startswith("#")]
+    if not keys:
+        print("sca-cert: give your public key(s) on stdin", file=sys.stderr)
+        return 2
+    request: dict = {"public_keys": keys[:32]}
+    if len(sys.argv) > 1:
+        try:
+            request["validity_hours"] = int(sys.argv[1])
+        except ValueError:
+            print("sca-cert: validity must be a number of hours", file=sys.stderr)
+            return 2
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(90)
+            s.connect(BROKER)
+            s.sendall((json.dumps(request) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        response = json.loads(data)
+    except (OSError, ValueError) as e:
+        print(f"sca-cert: certificate service unavailable ({e})", file=sys.stderr)
+        return 1
+    if "certificate" in response:
+        print(response["certificate"])
+        return 0
+    print(f"sca-cert: {response.get('error', 'unknown error')}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

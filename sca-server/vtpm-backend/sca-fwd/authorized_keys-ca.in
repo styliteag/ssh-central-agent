@@ -1,0 +1,1 @@
+from="@SCA_KEY_SERVER_ADDR@",restrict,command="/usr/local/libexec/sca-ca/sign" REPLACE_WITH_CONTENT_OF_/etc/sca-ca/tunnel.pub

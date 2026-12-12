@@ -19,8 +19,9 @@ from .agent import (
 )
 from .connection import (
     determine_security_level, start_remote_agent,
-    check_existing_connections, validate_local_agent
+    check_existing_connections, validate_local_agent, key_server_ssh_cmd
 )
+from .certificate import cert_file, ensure_certificate, needs_certificate
 from .multiplexer import setup_python_multiplexer
 from .socket_utils import verify_socket_working, resolve_socket_path, list_agent_keys
 from .process import kill_if_exists, find_socket_owner_pid, kill_mux_for_socket
@@ -35,6 +36,8 @@ from .platform_utils import expand_path
 # Constants
 MAX_LEVEL = 99
 CHECK_SECONDS = 30
+# Wait mode: retry a failed certificate renewal at most this often
+CERT_RETRY_SECONDS = 600
 # --retry: seconds before the first retry, doubled up to the maximum
 RETRY_FIRST_DELAY = 5
 RETRY_MAX_DELAY = 60
@@ -563,6 +566,7 @@ def execute_command_or_shell(
 
         # Give sockets a moment to stabilize before first check
         _sleep_unless_exiting(2)
+        last_cert_attempt = time.monotonic()
 
         while True:
             if sca_exiting:
@@ -594,6 +598,18 @@ def execute_command_or_shell(
                 sys.exit(255)
             else:
                 print(".", end="", file=sys.stderr, flush=True)
+                # Renew the SSH certificate (at most one attempt per CERT_RETRY_SECONDS)
+                certificate = cert_file()
+                if (certificate is not None and needs_certificate(certificate)
+                        and time.monotonic() - last_cert_attempt > CERT_RETRY_SECONDS):
+                    last_cert_attempt = time.monotonic()
+                    print(file=sys.stderr)
+                    id_file = find_identity_file()
+                    ensure_certificate(
+                        key_server_ssh_cmd(playbook_dir, ssh_config_file,
+                                           mux_ssh_auth_sock=socket_to_check),
+                        [socket_to_check], str(id_file) if id_file else None
+                    )
 
             _sleep_unless_exiting(CHECK_SECONDS)
 
@@ -677,6 +693,13 @@ def setup_new_connection(
     patch_jump_aliases(playbook_dir, ssh_config_file, my_level)
 
     log_success(f"Successfully started a remote agent at {sca_ssh_auth_sock}")
+
+    # SSH certificate for the login key (optional; failures only log)
+    ensure_certificate(
+        key_server_ssh_cmd(playbook_dir, ssh_config_file, temp_agent_sock=temp_agent_sock,
+                           use_identity_file=use_identity_file, identity_file=identity_file),
+        [temp_agent_sock, org_ssh_auth_sock], identity_file
+    )
 
     # Determine local agent socket for multiplexing
     local_agent_sock = None
@@ -812,6 +835,20 @@ def use_existing_connection(
 
     # Patch SSH config
     patch_jump_aliases(playbook_dir, ssh_config_file, my_level)
+
+    # Renew the SSH certificate when it is missing or half expired
+    certificate = cert_file()
+    if certificate is not None and needs_certificate(certificate):
+        id_file = find_identity_file()
+        ensure_certificate(
+            key_server_ssh_cmd(playbook_dir, ssh_config_file,
+                               mux_ssh_auth_sock=str(expand_path(mux_ssh_auth_sock)),
+                               temp_agent_sock=temp_agent_sock,
+                               use_identity_file=bool(temp_agent_sock),
+                               identity_file=str(id_file) if id_file else None),
+            [temp_agent_sock, org_ssh_auth_sock, str(expand_path(mux_ssh_auth_sock))],
+            str(id_file) if id_file else None
+        )
 
     # Handle level override
     if level is not None and level != MAX_LEVEL and level < my_level:

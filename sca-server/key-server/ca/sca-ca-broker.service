@@ -1,0 +1,31 @@
+[Unit]
+Description=SCA certificate broker: issues user certificates via the CA on the vTPM backend (see sca-server/README.md)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=sca-ca
+Group=sca-ca
+SupplementaryGroups=systemd-journal
+RuntimeDirectory=sca-ca
+RuntimeDirectoryMode=0755
+LoadCredential=tunnel:/etc/sca-ca/tunnel
+Environment=HOME=/run/sca-ca
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/sca-ca/sca-ca-broker
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

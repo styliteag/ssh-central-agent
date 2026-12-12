@@ -27,6 +27,7 @@ DEFAULTS: dict[str, Any] = {
     "bindir_become": False,
     "sca_auth_sock": "~/.ssh/scadev-agent.sock",
     "mux_auth_sock": "~/.ssh/scadev-mux.sock",
+    "sca_cert_file": "~/.ssh/scadev-cert.pub",
     "command_sca": "sca",
 }
 
