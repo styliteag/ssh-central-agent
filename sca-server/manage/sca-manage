@@ -21,6 +21,7 @@ import contextlib
 import datetime
 import difflib
 import grp
+import ipaddress
 import json
 import os
 import pwd
@@ -34,6 +35,12 @@ CONFIG = os.environ.get("SCA_MANAGE_CONFIG", "/etc/sca/manage.toml")
 BACKUP_ROOT = "/root/backup/sca-manage"
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 KEY_RE = re.compile(r"^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( .*)?$")
+# [hosts.<name>] is written as a bare TOML key: no dots. "hostname" and "address" may be DNS names.
+NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
+DNS_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+HOST_KEYS = {"address", "port", "hostname", "groups", "listen", "personal_keys", "sources", "nameservers", "search"}
 MANAGED_HEADER = "# Managed by sca-manage. Local changes are overwritten.\n"
 PRINCIPALS_COMMAND = r"""#!/bin/sh
 # Managed by sca-manage. sshd AuthorizedPrincipalsCommand: $1 = account (%u), $2 = certificate key ID (%i).
@@ -83,15 +90,46 @@ class Node:
         self.changes: list[dict] = []
         self.ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.changed_paths: set[str] = set()
+        # path -> (backup copy, or None if the file was new; uid; gid): how to undo this run's change
+        self.undo: dict[str, tuple] = {}
 
     def change(self, what: str, detail: str = "") -> None:
         self.changes.append({"what": what, "detail": detail})
 
-    def backup(self, path: str) -> None:
-        if os.path.lexists(path):
-            dest = os.path.join(BACKUP_ROOT, self.ts, path.lstrip("/"))
-            os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-            shutil.copy2(path, dest, follow_symlinks=False)
+    def backup(self, path: str) -> str | None:
+        if not os.path.lexists(path):
+            return None
+        dest = os.path.join(BACKUP_ROOT, self.ts, path.lstrip("/"))
+        os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+        shutil.copy2(path, dest, follow_symlinks=False)
+        return dest
+
+    def remember(self, path: str) -> None:
+        """Back up path before it is changed and note how to put it back."""
+        if path in self.undo:  # changed before in this run: keep the first backup
+            return
+        st = os.lstat(path) if os.path.lexists(path) else None
+        self.undo[path] = (self.backup(path), st.st_uid if st else 0, st.st_gid if st else 0)
+
+    def restore(self, prefix: str) -> list[str]:
+        """Undo this run's changes to prefix (a file, or everything below a directory)."""
+        done = []
+        for path, (saved, uid, gid) in sorted(self.undo.items()):
+            if path != prefix and not path.startswith(prefix.rstrip("/") + "/"):
+                continue
+            if saved is None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+            else:
+                tmp = os.path.join(os.path.dirname(path), f".sca-manage.restore.{os.getpid()}")
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp)
+                shutil.copy2(saved, tmp, follow_symlinks=False)
+                os.chown(tmp, uid, gid, follow_symlinks=False)
+                os.replace(tmp, path)
+            self.changed_paths.discard(path)
+            done.append(path)
+        return done
 
     # files ------------------------------------------------------------------------------
     def file(self, path: str, content: str | None, mode: int = 0o644, owner: str = "root",
@@ -104,7 +142,7 @@ class Node:
             if old is not None:
                 self.change(f"remove {label or path}")
                 if self.apply:
-                    self.backup(path)
+                    self.remember(path)
                     os.unlink(path)
                     self.changed_paths.add(path)
             return
@@ -128,7 +166,7 @@ class Node:
                                                   "live", "desired", n=1))
         self.change(f"{'write' if old is None else 'update'} {label or path}", detail)
         if self.apply:
-            self.backup(path)
+            self.remember(path)
             d = os.path.dirname(path)
             os.makedirs(d, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=d, prefix=".sca-manage.")
@@ -253,17 +291,35 @@ class Node:
 
     # hooks ------------------------------------------------------------------------------
     def hooks(self) -> None:
-        for h in self.d.get("hooks", []):
-            if not any(p == h["path"] or p.startswith(h["path"].rstrip("/") + "/") for p in self.changed_paths):
-                continue
+        """
+        Validate, then activate, what this run changed. A hook whose validation fails gets its
+        files put back, so a configuration that the service rejects never stays on disk (it would
+        take effect at the next restart or boot). The other hooks still run: a file that was
+        written and is valid must be activated now, later runs would find it in sync.
+        """
+        todo = [h for h in self.d.get("hooks", [])
+                if any(p == h["path"] or p.startswith(h["path"].rstrip("/") + "/") for p in self.changed_paths)]
+        failed = []
+        for h in todo:
+            error = None
             for cmd in h.get("validate", []):
                 r = _run(cmd, check=False)
                 if r.returncode != 0:
-                    raise Error(f"validation failed ({' '.join(cmd)}): {r.stdout.strip()} — files were "
-                                f"written, backup in {BACKUP_ROOT}/{self.ts}")
-            for cmd in h.get("run", []):
-                _run(cmd)
-                self.change(f"ran {' '.join(cmd)}")
+                    error = f"validation failed ({' '.join(cmd)}): {r.stdout.strip()}"
+                    break
+            if error:
+                restored = self.restore(h["path"])
+                failed.append(f"{error} — not activated, previous state restored: "
+                              f"{', '.join(restored) or 'nothing to restore'}")
+                continue
+            try:
+                for cmd in h.get("run", []):
+                    _run(cmd)
+                    self.change(f"ran {' '.join(cmd)}")
+            except Error as e:
+                failed.append(f"{e} — files under {h['path']} were written and are valid")
+        if failed:
+            raise Error("; ".join(failed) + f"; backup in {BACKUP_ROOT}/{self.ts}")
 
     def run(self) -> dict:
         self.packages(self.d.get("packages", []))
@@ -355,8 +411,79 @@ def save(cfg: dict, path: str = CONFIG) -> None:
     os.replace(tmp, path)
 
 
-def validate(cfg: dict) -> list[str]:
+def _is_port(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 65535
+
+
+def _is_ip(v, network: bool = False, ipv4_only: bool = False) -> bool:
+    """An IP address; with network=True also a network in CIDR form (host bits must be zero)."""
+    if not isinstance(v, str):
+        return False
+    try:
+        ip = ipaddress.ip_network(v) if network else ipaddress.ip_address(v)
+    except ValueError:
+        return False
+    return ip.version == 4 or not ipv4_only
+
+
+def _is_list(v, item_ok, minimum: int = 0, maximum: int = 64) -> bool:
+    return isinstance(v, list) and minimum <= len(v) <= maximum and all(item_ok(x) for x in v)
+
+
+def _network_errors(where: str, sources, nameservers, search) -> list[str]:
+    """Values that end up in nftables, sshd and resolv.conf on the jump hosts (None: not set)."""
     errors = []
+    if sources is not None and not _is_list(sources, lambda x: _is_ip(x, network=True, ipv4_only=True), minimum=1):
+        errors.append(f"{where}sources: need at least one IPv4 address or network (CIDR), got {sources!r}")
+    if nameservers is not None and not _is_list(nameservers, _is_ip, maximum=3):
+        errors.append(f"{where}nameservers: at most 3 IP addresses, got {nameservers!r}")
+    if search is not None and not _is_list(search, lambda x: isinstance(x, str) and DNS_RE.match(x), maximum=6):
+        errors.append(f"{where}search: at most 6 domain names, got {search!r}")
+    return errors
+
+
+def validate_settings(s: dict) -> list[str]:
+    errors = [f"settings: unknown key {k}" for k in sorted(set(s) - set(SETTINGS_DEFAULTS))]
+    if not isinstance(s["levels"], int) or isinstance(s["levels"], bool) or not 1 <= s["levels"] <= 9:
+        errors.append(f"settings: levels must be 1..9, got {s['levels']!r}")
+    for k in ("principals_file", "ca_public_key", "shell"):
+        if not isinstance(s[k], str) or not PATH_RE.match(s[k]):
+            errors.append(f"settings: {k} must be an absolute path, got {s[k]!r}")
+    if not _is_port(s["jump_port"]):
+        errors.append(f"settings: jump_port must be 1..65535, got {s['jump_port']!r}")
+    return errors + _network_errors("settings: jump_", s["jump_sources"], s["jump_nameservers"], s["jump_search"])
+
+
+def validate_host(name: str, h) -> list[str]:
+    """One [hosts.<name>] table, except its groups (checked against the known groups)."""
+    where = f"host {name}: "
+    if not NODE_RE.match(name) or name == "key-server":
+        return [where + "invalid name (letters, digits, - and _; key-server is reserved)"]
+    if not isinstance(h, dict):
+        return [where + "must be a table"]
+    errors = [f"{where}unknown key {k}" for k in sorted(set(h) - HOST_KEYS)]
+    address = h.get("address")
+    if not address:
+        errors.append(where + "address missing")
+    elif not _is_ip(address) and not (isinstance(address, str) and DNS_RE.match(address)):
+        errors.append(f"{where}address must be an IP address or a host name, got {address!r}")
+    if "port" in h and not _is_port(h["port"]):
+        errors.append(f"{where}port must be 1..65535, got {h['port']!r}")
+    if "hostname" in h and not (isinstance(h["hostname"], str) and DNS_RE.match(h["hostname"])):
+        errors.append(f"{where}hostname must be a host name, got {h['hostname']!r}")
+    if "listen" in h and not _is_list(h["listen"], _is_port, minimum=1, maximum=8):
+        errors.append(f"{where}listen must be 1 to 8 ports (1..65535), got {h['listen']!r}")
+    if not isinstance(h.get("personal_keys", False), bool):
+        errors.append(f"{where}personal_keys must be true or false")
+    if not _is_list(h.get("groups", []), lambda x: isinstance(x, str)):
+        errors.append(f"{where}groups must be a list of group names")
+    return errors + _network_errors(where, h.get("sources"), h.get("nameservers"), h.get("search"))
+
+
+def validate(cfg: dict) -> list[str]:
+    errors = validate_settings(cfg["settings"])
+    if errors:  # the checks below depend on the settings
+        return errors
     levels = cfg["settings"]["levels"]
     for name in cfg["groups"]:
         if not NAME_RE.match(name) or name.startswith("level-"):
@@ -386,8 +513,10 @@ def validate(cfg: dict) -> list[str]:
         if name in cfg["removed_users"]:
             errors.append(f"user {name}: also listed in removed_users")
     for name, h in cfg["hosts"].items():
-        if not h.get("address"):
-            errors.append(f"host {name}: address missing")
+        host_errors = validate_host(name, h)
+        errors.extend(host_errors)
+        if host_errors:
+            continue
         for g in h.get("groups", []):
             m = re.match(r"^level-(\d+)$", g)
             if (m and not 1 <= int(m.group(1)) <= levels) or (not m and g not in cfg["groups"]):
@@ -971,7 +1100,7 @@ def main() -> int:
     p.add_argument("--address")
     p.add_argument("--port", type=int)
     p.add_argument("--groups", nargs="*")
-    p.add_argument("--listen", nargs="*")
+    p.add_argument("--listen", nargs="*", type=int)
     p = sub.add_parser("import", add_help=False)
     p.add_argument("--ansible")
     p.add_argument("--force", action="store_true")
