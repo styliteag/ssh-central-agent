@@ -32,7 +32,7 @@ The system relies on three main pillars:
 -   **`playbook.yml`**: Legacy Ansible equivalent of the installer, kept until it is retired; must produce identical files.
 -   **`config_single`**: **Generated** SSH config with Host blocks (sca-key, jump levels, wildcard suffix patterns). Loaded first via `~/.ssh/config`. **Do not edit directly.**
 -   **`config_match`**: **Generated** SSH config with Match blocks (common settings for tagged hosts). Loaded last via `~/.ssh/config`. **Do not edit directly.**
--   **`hosts/`**: Directory containing individual host configuration files (YAML-like). Loaded between `config_single` and `config_match`.
+-   **`hosts/`**: Directory containing individual host configuration files (plain `ssh_config`, private, gitignored). Loaded between `config_single` and `config_match`.
 -   **`localvars.yml`**: Local variable overrides for Ansible deployment.
 -   **`templates/`**: Jinja2 templates (`config_single.j2`, `config_match.j2`, `sca.sh.j2`, `sca.py.j2`, etc.) used to generate the final files.
 
@@ -133,7 +133,7 @@ the private key of the certified key (from the agent or the file). Server side:
 
 ### Adding a New Host
 1.  Create or edit a file in `hosts/`.
-2.  Follow the existing format (Host, Hostname, User, Port, etc.).
+2.  Follow the `addhost` pattern: `Host <name> <name>_* sca-<name> sca-<name>_*`, `Tag sca-host`, `Tag File-<file>` (format and suffixes: `README.md`, "Host Entries").
 3.  No regeneration needed: `hosts/*` is included live by `~/.ssh/config`.
 
 ## Environment Variables

@@ -1,136 +1,79 @@
-# Setup Guide: Private Hosts Configuration
+# Setup Guide: Private Hosts Repository
 
-This repository contains the public SSH Central Agent (SCA) configuration. Host configurations are stored separately in a private repository to keep sensitive information secure.
+This repository is public. Your host entries (names, addresses, ports) are not: they live
+in the `hosts/` directory, which is gitignored here. This guide covers how a team shares
+that directory through a private repository.
 
-## Initial Setup
+Installing the client itself is described in [README.md](README.md#installation); the
+format of a host entry in [README.md](README.md#host-entries).
 
-### Recommended Installation Location
+## Layouts
 
-**Best practice:** Check out the repository in `~/.ssh/sca`. However, the installer will adapt to any location - you can install it anywhere on your system.
+Run these from the repository root (recommended: `~/.ssh/sca`).
 
-### Initialize the repositories
+**Option A: clone the private repository as `hosts`**
 
-1. **Clone the repository:**
-   ```bash
-   # Recommended location
-   git clone https://github.com/styliteag/ssh-central-agent ~/.ssh/sca
-   # or git clone git@github.com:styliteag/ssh-central-agent.git ~/.ssh/sca
-   cd ~/.ssh/sca
-   
-   # Or any other location - the installer will adapt
-   # git clone <repository-url> /path/to/sca
-   # cd /path/to/sca
-   ```
-
-2. **Create the hosts directory:**
-   
-   After checkout, you need to create a `hosts` directory. This can be:
-   
-   **Option A: Symlink to a separate private repository** (recommended for team setups):
-   ```bash
-   # Clone your private hosts repository separately
-   git clone ssh://git@git-yourdomain.com/your-project/ssh-central-agent-hosts.git ~/sca-hosts
-   
-   # Create symlink
-   ln -s ~/sca-hosts hosts
-   ```
-   
-   **Option B: Clone private repo directly as hosts directory:**
-   ```bash
-   git clone ssh://git@git-yourdomain.com/your-project/ssh-central-agent-hosts.git hosts
-   ```
-   
-   **Option C: Create empty directory** (if you don't have access to the private hosts repository yet):
-   ```bash
-   mkdir hosts
-   ```
-   
-   You can add host configuration files later or set up the private repository when available.
-
-3. **Configure local variables:**
-   ```bash
-   cp localvars-example.yml localvars.yml
-   # Edit localvars.yml with your credentials and hostnames
-   ```
-
-4. **Run the installer:**
-   ```bash
-   ./install.py --check --diff   # preview, writes nothing
-   ./install.py
-   ```
-   
-   (`ansible-playbook playbook.yml` still works as a fallback.) The installer automatically detects the installation location and adapts all paths accordingly.
-
-### Directory Structure
-
-After setup, your directory structure should look like this:
-
-**Recommended structure (`~/.ssh/sca`):**
+```bash
+git clone ssh://git@git.example.com/your-project/ssh-central-agent-hosts.git hosts
 ```
-~/.ssh/sca/                          # Main repository (recommended location)
-├── hosts -> ~/sca-hosts/            # Symlink to private repo (or direct clone)
-├── playbook.yml
+
+**Option B: clone it elsewhere and symlink**
+
+```bash
+git clone ssh://git@git.example.com/your-project/ssh-central-agent-hosts.git ~/sca-hosts
+ln -s ~/sca-hosts hosts
+```
+
+**Option C: empty directory** (no private repository yet)
+
+```bash
+mkdir hosts
+```
+
+You can turn it into a repository later (`git init` inside `hosts/`).
+
+Do not copy a hosts directory between machines; clone it, so that everyone gets updates.
+
+## Directory Structure
+
+```
+~/.ssh/sca/                  # this repository
+├── hosts/                   # private repository (clone or symlink), gitignored
+│   ├── kunden               # default file for `sca --add` and `./addhost`
+│   ├── customer-a           # one file per customer or group
+│   └── internal
+├── localvars.yml            # your settings, gitignored
+├── install.py
 ├── templates/
-├── localvars.yml
-└── ...
-
-~/sca-hosts/                         # Private hosts repository (separate)
-    ├── bonis
-    ├── caritas
-    ├── dev
-    └── ...
-```
-
-**Alternative structure (if hosts is a direct clone):**
-```
-~/.ssh/sca/                          # Main repository
-├── hosts/                           # Private hosts repository (cloned directly)
-│   ├── bonis
-│   ├── caritas
-│   └── ...
-├── playbook.yml
 └── ...
 ```
 
-**Note:** The installer adapts to any installation location - the paths shown above are just examples.
+Each file in `hosts/` is a plain `ssh_config` file with one `Host` block per host. The file
+name is free; it appears in the entry as `Tag File-<file>`.
 
 ## Updating
 
-### Update Main Repository
+**This repository:**
+
 ```bash
-cd ~/.ssh/sca  # or wherever you installed it
+cd ~/.ssh/sca
 git pull
+./install.py --check --diff   # preview
 ./install.py
 ```
 
-### Update Private Hosts Repository
+**The hosts repository:**
 
-**If hosts is a symlink:**
 ```bash
-cd ~/sca-hosts  # or wherever your private hosts repo is
+cd ~/.ssh/sca/hosts    # also works through the symlink
 git pull
 ```
 
-**If hosts is a direct clone:**
-```bash
-cd ~/.ssh/sca/hosts
-git pull
-```
-
-**If hosts is a git submodule:**
-```bash
-cd ~/.ssh/sca
-git submodule update --remote --merge hosts
-```
+No installer run is needed after a hosts update: `~/.ssh/config` includes `hosts/*` and
+ssh reads it on every connection.
 
 ## Notes
 
-- The `hosts/` directory is gitignored in the public repository
-- The `hosts` directory can be:
-  - A symlink to another private repository (recommended)
-  - A direct clone of a private repository
-  - An empty directory (if you don't have access to the private repo yet)
-- Never copy the hosts directory - always use a symlink or git clone
-- The installer automatically adapts to the installation location
-- Both repositories can be updated independently
-- Recommended installation location is `~/.ssh/sca`, but any location works
+- Never commit host entries or `localvars.yml` to the public repository.
+- Both repositories are updated independently.
+- The installer adapts to the location of the checkout; `~/.ssh/sca` is the recommended one.

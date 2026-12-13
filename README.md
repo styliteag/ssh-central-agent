@@ -17,23 +17,23 @@ The `sca` command creates a subshell environment where your SSH client can acces
 
 A common enterprise deployment pattern involves:
 
-1. **SSH Gateway Hosts**: Multi-level jump hosts (`sca-jmp-level1`, `sca-jmp-level2`, `sca-jmp-level3`, etc.) that route connections to protected infrastructure based on security levels
-2. **Central Servers with YubiKeys**: Each jump host (level 1 and above) can have one or more YubiKeys physically attached and managed by the SSH agent. Level 0 typically does not use YubiKeys.
-3. **Local Agent Access**: Users connect to the appropriate gateway based on their security level, which forwards the remote SSH agent socket (containing YubiKey keys) to their local machine
+1. **Key server**: One central server (`sca-key`) that holds the hardware-backed SSH keys (YubiKeys and/or a vTPM), one set of keys per security level, and serves them through an SSH agent per level
+2. **SSH Gateway Hosts**: Multi-level jump hosts (`sca-jmp-level1`, `sca-jmp-level2`, `sca-jmp-level3`) that route connections to protected infrastructure based on security levels
+3. **Local Agent Access**: Users log in to the key server with their own key. The key server forwards the agent socket of their security level to their local machine
 
 ### How It Works
 
 When you run `sca`, it:
-- Connects to the SSH gateway host corresponding to your security level (level 1-x) using your local credentials
-- Establishes an SSH agent forwarding connection to the jump host's agent (which has access to one or more YubiKeys)
-- Creates a local socket (`~/.ssh/scadev-agent.sock`) that proxies authentication requests to the remote YubiKey(s)
-- Multiplexes this remote agent with your local agent, giving you access to both sets of keys seamlessly
+- Connects to the key server using your local credentials and reads your security level from your groups there (`level-1` … `level-3`)
+- Forwards the key server's agent for that level to a local socket (`~/.ssh/scadev-agent.sock`). Signing requests go to the remote YubiKey(s) or vTPM
+- Multiplexes this remote agent with your local agent (`~/.ssh/scadev-mux.sock`), giving you access to both sets of keys seamlessly
+- Points the `sca-jump` alias at the jump host of your level, so hosts that are not directly reachable are reached through it
 
-**Multi-YubiKey Support**: Each jump host can have multiple YubiKeys attached, and all keys from all YubiKeys on that host become available through the forwarded agent socket. This allows for redundancy, different key types, or multiple security roles within the same level.
+**Multiple keys per level**: A level can have several keys (several YubiKeys, a vTPM key, or both). All of them become available through the forwarded agent socket. This allows for redundancy, different key types, or a migration from one to the other.
 
 ### Benefits
 
-- **Centralized Security**: YubiKeys remain physically secured at the jump host servers, never leaving the controlled environment
+- **Centralized Security**: YubiKeys remain physically secured at the key server, never leaving the controlled environment
 - **Multi-Level Architecture**: Different security levels (1-x) can have their own YubiKey(s), allowing for granular access control and separation of concerns
 - **Scalable Key Management**: Each level can have one or more YubiKeys, supporting redundancy, different key types, or multiple security roles
 - **No Physical Access Required**: Users don't need direct physical access to the YubiKeys - authentication happens remotely through the gateway
@@ -44,14 +44,41 @@ When you run `sca`, it:
 
 This architecture is ideal for organizations that need to provide secure SSH access to sensitive infrastructure while maintaining strict control over hardware security keys across multiple security levels.
 
-### Server Setup Documentation
+## Deployment Overview
 
-Detailed documentation for setting up the `sca-jmp` (jump host) and `sca-key` (YubiKey server) infrastructure will be published in a future release. This will include:
+A complete deployment has four roles. This repository contains the client and the
+templates for the server side.
 
-- Jump host configuration and deployment
-- YubiKey server setup and agent configuration
-- Multi-level security architecture implementation
-- Best practices for production deployments
+```
+your machine                key server (sca-key)                 jump hosts              targets
+────────────                ────────────────────                 ──────────              ───────
+sca ── ssh (your key) ────► sshd: account + groups level-N
+   ◄── agent socket ─────── agent per level (YubiKey / vTPM)
+   ◄── certificate ──────── user CA (optional)
+
+ssh <host> ─────────────────────────────────────────────────────► sca-jmp-levelN ───────► <host>
+            (signed by the level key through the forwarded agent)
+```
+
+| Role | What it does | Set up with |
+|---|---|---|
+| **Client** (your machine) | runs `sca`, merges local and remote agent | this README, [Quick Start](#quick-start) |
+| **Key server** | user accounts, level groups, agent per level, optional user CA | [sca-server/README.md](sca-server/README.md) |
+| **Jump hosts** (one per level) | SSH hop into the protected networks | [sca-server/README.md](sca-server/README.md#jump-hosts) |
+| **Targets** | the hosts you administer; they trust the level keys or the user CA | [sca-server/README.md](sca-server/README.md#targets) |
+
+Order for a new deployment:
+
+1. Admin: set up the key server (and the vTPM backend, if used).
+2. Admin: set up the jump hosts and roll the level public keys (or the user CA) out to the targets.
+3. Admin: create an account on the key server for each user, with the user's public key
+   and the level groups.
+4. User: install the client (below) and add host entries.
+
+**You only want to use an existing deployment?** Then you need step 4 only. Ask your
+admin for: the address and port of the key server, your username there, and access to
+the private hosts repository (if your team has one). Send the admin the public key you
+will log in with.
 
 **Interested in Enterprise Deployment?**
 
@@ -65,6 +92,14 @@ If your company is interested in implementing this SSH gateway architecture with
 ## Quick Start
 
 ### Prerequisites
+
+On your machine (macOS or Linux):
+
+- **Python 3.12 or later** (`python3 --version`). No pip packages are needed.
+- **OpenSSH 9.4 or later** (`ssh -V`). The generated config uses `Tag` and `Match tagged`.
+- **socat**. Host entries first try a direct connection with `socat` and fall back to the jump host.
+- **An account on the key server**, with your public key and a level group (see
+  [Deployment Overview](#deployment-overview)).
 
 1. **Generate an SSH key** (if you don't have one):
 
@@ -103,14 +138,15 @@ ssh-add ~/.ssh/id_ed25519
 1. **Clone the repository:**
    ```bash
    git clone https://github.com/styliteag/ssh-central-agent ~/.ssh/sca
-   # or git clone https://github.com/styliteag/ssh-central-agent ~/.ssh/sca
+   # or: git clone git@github.com:styliteag/ssh-central-agent.git ~/.ssh/sca
+   cd ~/.ssh/sca
    ```
 
 2. **Create the hosts directory:**
-   After checkout, create a `hosts` directory. This can be:
-   - A symlink to another private repository (recommended for team setups)
-   - An empty directory (if you don't have access to the private hosts repo yet)
-   - A separate private git repository
+   The `hosts` directory holds your host entries (see [Host Entries](#host-entries)). It
+   is private and not part of this repository. It can be:
+   - A clone of or a symlink to a private repository (recommended for teams, see [SETUP.md](SETUP.md))
+   - An empty directory that you fill yourself
    
    ```bash
    # Option 1: Create empty directory
@@ -120,17 +156,22 @@ ssh-add ~/.ssh/id_ed25519
    git clone <private-hosts-repo-url> hosts
    ```
 
-3. **Configure your settings** (optional):
+3. **Configure your settings** (required):
    ```bash
-   # Copy the example file
    cp localvars-example.yml localvars.yml
-   
-   # Edit localvars.yml and set:
-   # - sca_key_server: host or host:port of your SCA key server, or a list tried in order
-   # - sca_key_server_port: Default port for entries without :port
-   # - remote_username: Your username on remote servers
-   # - my_ssh_key: (optional) Custom key for SCA connections, e.g., ~/.ssh/id_ed25519_sca
    ```
+   Edit `localvars.yml`. The example file contains placeholders; nothing connects until
+   you replace them:
+
+   | Setting | Meaning |
+   |---|---|
+   | `sca_key_server` | host or `host:port` of the key server, or a list tried in order (required) |
+   | `sca_key_server_port` | port for entries without `:port` (required) |
+   | `remote_username` | your username on the key server and the jump hosts (required) |
+   | `my_ssh_key` | key file for the key server login, e.g. `~/.ssh/id_ed25519_sca` (optional) |
+   | `bindir`, `bindir_become` | where the `sca` command is linked (default `/usr/local/bin`); set `bindir_become: True` if that needs sudo |
+
+   The other settings are explained in `localvars-example.yml`.
 
 4. **Run the installer** (Python stdlib only, no Ansible needed):
    ```bash
@@ -139,21 +180,26 @@ ssh-add ~/.ssh/id_ed25519
    ```
    `ansible-playbook playbook.yml` still works and produces the same files.
 
-  This will:
-  - Generate the Python entrypoint `sca` and the legacy bash entrypoint `sca.sh`
-  - Create SSH configuration files (`config_single` for Host blocks, `config_match` for Match blocks)
-  - Add `Include` lines to `~/.ssh/config` (load order: `config_single` → `hosts/*` → `config_match`)
-  - Set up shell integration (.bashrc/.zshrc)
+   The installer changes files outside the repository. Run the preview first. It:
+   - Generates `sca.py`, `sca.sh`, `config_single` and `config_match` in the repository
+   - Links `sca` and `sca.sh` into `bindir` (must be in your `PATH`)
+   - Adds three `Include` lines to `~/.ssh/config` (load order: `config_single` → `hosts/*` → `config_match`)
+   - Adds a marked block to `~/.zshrc` and `~/.bashrc` if they exist (see [Shell Integration](#shell-integration)); a backup copy ending in `~` is kept
 
-**Note:** The installer automatically adapts to wherever you've checked out the repository. See [SETUP.md](SETUP.md) for detailed setup instructions.
+   Run it again after every `git pull` and after every change to `localvars.yml`.
 
-### What’s New (Python Port)
+5. **Check the result:**
+   ```bash
+   sca --version                                        # the command is in your PATH
+   ssh -G sca-key | grep -E '^(user|hostname|port) '    # shows your key server and username
+   sca -s                                               # connects; asks for your key passphrase
+   ssh-add -l                                           # inside the subshell: your keys and the level keys
+   ```
+   `Could not determine your security level` means the login worked but your account on
+   the key server has no `level-N` group. `Permission denied` means the key server does
+   not know your public key. Ask your admin in both cases.
 
-The project now ships **two parallel entrypoints**:
-- **`sca`** → Python implementation (generated from `templates/sca.py.j2`)
-- **`sca.sh`** → Legacy bash implementation (generated from `templates/sca.sh.j2`)
-
-Use `sca` by default. Keep `sca.sh` only for legacy workflows or comparison.
+**Note:** The installer adapts to wherever you've checked out the repository.
 
 ### Usage
 
@@ -277,6 +323,66 @@ sca -dr --key=local     # Debug mode + reverse agent order
 sca --wait --key=local  # Background monitoring mode
 ```
 
+## Host Entries
+
+Host entries are ordinary `ssh_config` blocks in files under `hosts/`. One file per
+customer or group is a good layout; the default file is `hosts/kunden`. ssh reads
+`hosts/*` on every connection, so a new entry works at once, without the installer.
+
+```
+Host web1 web1_* sca-web1 sca-web1_*
+    user root
+    hostname 192.0.2.10
+    port 22
+    Tag sca-host
+    Tag File-kunden
+```
+
+- The `Host` line must list all four patterns. `web1_*` and `sca-web1_*` make the suffixes below work.
+- `Tag sca-host` applies the common SCA settings from `config_match`: the multiplexed
+  agent, the SSH certificate, and "try direct, else through `sca-jump`".
+- `Tag File-<file>` names the file the entry is in.
+
+Create an entry by hand or with:
+
+```bash
+sca --add web1                               # appends to hosts/kunden: root@web1, port 22
+./addhost [file] name [ip] [port] [user]     # from the repository root, all fields
+sca --find web1                              # show the entry
+ssh -G web1 | grep -E '^(user|hostname|port) '   # what ssh will use
+```
+
+Then connect with `sca web1`, or with plain `ssh web1` inside `sca -s`.
+
+### Suffixes
+
+Add a suffix to the host name to change how one connection is made. The host entry stays
+the same.
+
+| Suffix | Effect |
+|---|---|
+| `web1` | default: multiplexed agent; direct if reachable, else through the jump host |
+| `web1_direct` | no jump host and no proxy command |
+| `web1_jump` | always through the jump host (`ProxyJump sca-jump`) |
+| `web1_nojump` | no `ProxyJump` |
+| `web1_proxy` | through the jump host with `ProxyCommand` (`ssh -W`) |
+| `web1_noproxy` | no `ProxyCommand` |
+| `web1_my` | direct if reachable, else through the jump host |
+| `web1_local` | your local agent; forwards the remote agent to the host |
+| `web1_remote` | the remote agent only, also forwarded to the host |
+| `web1_mux` | the multiplexed agent, also forwarded to the host |
+| `web1_org` | the agent in `$ORG_SSH_AUTH_SOCK` |
+
+`sca-jump` is the jump host of your security level. `sca` sets this alias on its first run.
+
+## Python and Bash Entrypoints
+
+The installer generates two entrypoints:
+- **`sca`** → Python implementation (generated from `templates/sca.py.j2`)
+- **`sca.sh`** → Legacy bash implementation (generated from `templates/sca.sh.j2`)
+
+Use `sca`. Keep `sca.sh` only for legacy workflows or comparison.
+
 ## SSH Agent Multiplexing
 
 The system uses the built-in Python multiplexer (`sshagentmux.py`) to combine local and remote SSH agents into a single socket. No external multiplexer is supported.
@@ -299,7 +405,10 @@ ssh-keygen -L -f ~/.ssh/scadev-cert.pub   # principals and validity
 
 ## Shell Integration
 
-Add to your `~/.zshrc` or `~/.bashrc`:
+The installer adds this block to `~/.zshrc` and `~/.bashrc`, between
+`(sca-ssh-gateway) ANSIBLE MANAGED BLOCK` markers. You do not need to add it yourself. It
+is shown here so you know what it does: inside an `sca` subshell it marks the prompt and
+points `SSH_AUTH_SOCK` at the SCA agent; outside it remembers your own agent.
 
 ```bash
 # SCA-KEY subshell integration (SSH Central Agent)
@@ -346,19 +455,19 @@ installation) is documented in [sca-server/README.md](sca-server/README.md).
 
 ## macOS Notes
 
-For macOS, you may need to use `/usr/local/bin/ssh-agent` instead of the built-in one:
+`sca` needs OpenSSH 9.4 or later. Check which `ssh` is first in your `PATH`:
 
 ```bash
 which ssh
-# Should show: /usr/local/bin/ssh
-
 ssh -V
-# Should show: OpenSSH_8.8p1 or later
+# Should show: OpenSSH_9.4 or later
 ```
 
-If needed:
+If the built-in OpenSSH is older, install a newer one (e.g. `brew install openssh`) and
+use its `ssh-agent` as well:
+
 ```bash
 pkill ssh-agent
-eval $(/usr/local/bin/ssh-agent)
+eval $("$(brew --prefix)/bin/ssh-agent")
 ssh-add ~/.ssh/id_xx_sk
 ```

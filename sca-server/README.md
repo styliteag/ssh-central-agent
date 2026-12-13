@@ -86,6 +86,10 @@ Rules that keep the levels apart:
 Tested with Ubuntu 26.04 (key server) and Debian 13 (backend), OpenSSH 10, Python 3.12+.
 Commands run as root. `N` stands for each level (1, 2, 3); repeat per level.
 
+Order: key server (sections 0–2), vTPM backend and mux if used (3–5), verify (6), then
+[jump hosts](#jump-hosts) and [targets](#targets), then certificates if used (7–9). After
+that the users install the client (root `README.md`).
+
 ### 0. Render the files
 
 ```sh
@@ -102,6 +106,21 @@ for N in 1 2 3; do groupadd level-$N; done
 usermod -aG level-1,level-2,level-3 alice     # a level-3 user: member of all levels up to 3
 usermod -aG level-1,level-2 bob               # a level-2 user
 ```
+
+Each user needs an account on the key server, their public key, and at least one level
+group. The client reads the level from the groups; without a `level-N` group it stops with
+`Could not determine your security level`. By hand:
+
+```sh
+useradd --create-home --shell /bin/bash alice
+install -d -m 0700 -o alice -g alice /home/alice/.ssh
+install -m 0600 -o alice -g alice alice.pub /home/alice/.ssh/authorized_keys   # the key alice sent you
+```
+
+or with [`sca-manage`](#sca-manage-users-keys-groups-jump-hosts), which keeps users, keys and
+groups in one file. The shell must be bash: `bash.bashrc.sca` selects the agent socket.
+The username is what the user sets as `remote_username` in the client's `localvars.yml`;
+the key server's address and sshd port are `sca_key_server` and `sca_key_server_port`.
 
 - Merge `out/key-server/sshd_config.sca` into `/etc/ssh/sshd_config`, `sshd -t`, `systemctl reload ssh`.
 - `install -m 0755 out/key-server/ragent /usr/local/bin/ragent`.
@@ -237,6 +256,59 @@ SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -D    # must fail: "Failed
 - Stop `sca-vtpm-bridge@N`: the mux keeps serving the YubiKey key; start it again.
 - From a client: `sca` shows the keys of the user's level; log in to a target with each key.
 - `journalctl -u sca-mux@N` logs each sign with key, source agent, user and pid.
+
+## Jump hosts
+
+A jump host is the SSH hop from the user's machine into the networks of one level. The
+client config (`templates/config_single.j2`) fixes where it looks for them:
+
+| Client alias | Address | Port |
+|---|---|---|
+| `sca-jmp-level0` | key server address | key server sshd port (the key server itself is the hop) |
+| `sca-jmp-level1` | key server address | 9901 |
+| `sca-jmp-level2` | key server address | 9902 |
+| `sca-jmp-level3` | key server address | 9903 |
+
+The user's level decides which one the alias `sca-jump` points to. Users log in with
+`remote_username`, so the account names on the jump hosts are the same as on the key server.
+
+So the key server address must accept SSH for level N on port 990N. Two ways:
+
+- **Separate jump host per level (recommended).** The jump hosts are their own machines.
+  `sca-manage` sets them up (accounts, user CA, sshd on port 9922 by default, firewall).
+  Its firewall admits SSH only from `jump_sources`, the key server address. You need a
+  relay at the key server address that passes port 990N on to the level-N jump host and
+  that the jump host sees as coming from `jump_sources` (e.g. destination NAT with
+  masquerading, or a TCP proxy). **This relay is not part of this repository.**
+- **sshd on the key server itself**, listening on 9901–9903 as well. Simple, but all
+  levels then share one machine and one network position.
+
+Users log in to jump hosts set up by `sca-manage` with their SSH certificate, so the
+[certificate setup](#ssh-user-certificates-optional) (sections 7 and 8) is required for
+them. The jump host must reach the targets of its level on their SSH ports, and only those.
+
+Verify from a client, inside `sca -s`:
+
+```sh
+ssh -G sca-jump | grep -E '^(user|hostname|port) '   # key server address, port 990N
+ssh sca-jump true                                    # login works
+```
+
+## Targets
+
+A target is any host the users administer. It needs one of these in the `authorized_keys`
+of the account the users log in to (often `root`):
+
+- **The level's public keys.** List them on the key server and add each line:
+  ```sh
+  SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -L
+  ```
+  A target for level 2 gets the level-2 keys. Give it the level-3 keys as well if level-3
+  users may log in: users get the agent of their highest level only.
+- **The user CA**, if you use certificates: one `cert-authority` line, see section 9.
+
+The users then add the target as a host entry on their machine (root `README.md`, "Host
+Entries"). Keep those entries in a private repository that the team shares.
 
 ## SSH user certificates (optional)
 
