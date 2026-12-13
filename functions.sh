@@ -707,6 +707,48 @@ ensure_certificate() {
     return 0
 }
 
+# show_certificate: prominent summary of the current SSH certificate (or that there is none)
+show_certificate() {
+    local f info to now end left state c b r
+    f=$(cert_file_path) || return 0
+    c=$(color_stderr setaf 6); b=$(color_stderr bold); r=$(color_stderr sgr0)
+    if [ ! -f "$f" ]; then
+        log_warn "${b}SSH certificate${r}$(color_stderr setaf 3): none ($f) - jump hosts that need certificates will refuse you"
+        return 0
+    fi
+    info=$(ssh-keygen -L -f "$f" 2>/dev/null | awk '
+        /^[[:space:]]*Key ID:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/"/, ""); print "id=" $0 }
+        /^[[:space:]]*Signing CA:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/ \(using.*/, ""); print "ca=" $0 }
+        /^[[:space:]]*Valid:/ && / to / { v = $0; sub(/^[^:]*:[[:space:]]*(from )?/, "", v); split(v, a, " to "); print "from=" a[1]; print "to=" a[2] }
+        /^[[:space:]]*Principals:/ { p = 1; next }
+        p && /:/ { p = 0 }
+        p && NF { gsub(/^[[:space:]]+/, ""); list = list (list ? ", " : "") $0 }
+        END { print "principals=" list }')
+    to=$(echo "$info" | sed -n 's/^to=//p')
+    if [ -z "$to" ]; then
+        log_warn "SSH certificate: $f is not readable as a certificate"
+        return 0
+    fi
+    now=$(date +%s)
+    end=$(date -j -f "%Y-%m-%dT%H:%M:%S" "$to" +%s 2>/dev/null || date -d "$to" +%s 2>/dev/null || echo 0)
+    left=$((end - now))
+    if [ "$left" -le 0 ]; then
+        state="$(color_stderr setaf 1)${b}EXPIRED${r}"
+    elif [ "$left" -le 3600 ]; then
+        state="$(color_stderr setaf 3)${b}valid for $((left / 3600))h $(printf %02d $((left % 3600 / 60)))m${r}"
+    else
+        state="$(color_stderr setaf 2)${b}valid for $((left / 3600))h $(printf %02d $((left % 3600 / 60)))m${r}"
+    fi
+    {
+        echo "${c}┌${r} ${b}SSH certificate${r}  $state"
+        echo "${c}│${r}   principals  ${c}${b}$(echo "$info" | sed -n 's/^principals=//p')${r}"
+        echo "${c}│${r}   valid       $(echo "$info" | sed -n 's/^from=//p') -> $to"
+        echo "${c}│${r}   key ID      $(echo "$info" | sed -n 's/^id=//p')"
+        echo "${c}│${r}   CA          $(echo "$info" | sed -n 's/^ca=//p')"
+        echo "${c}└${r}   file        $f"
+    } >&2
+}
+
 # Determine user security level
 determine_security_level() {
     local ssh_cmd ssh_output ssh_exit_code my_level key_server
@@ -1227,6 +1269,7 @@ setup_new_connection() {
     SSH_AUTH_SOCK=$MUX_SSH_AUTH_SOCK ssh-add -l 2>&1 | while IFS= read -r line; do
       log_info "$line"
     done
+    show_certificate
   else
     log_error "Remote agent socket not available"
     exit 1
@@ -1483,6 +1526,7 @@ use_existing_connection() {
   SSH_AUTH_SOCK=$SSH_AUTH_SOCK ssh-add -l 2>&1 | while IFS= read -r line; do
     log_info "$line"
   done
+  show_certificate
 }
 
 # Check if ssh-agent-mux is installed and config exists

@@ -9,13 +9,14 @@ logins with plain keys keep working.
 """
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
 
 from .agent import find_identity_file
-from .logging_utils import log_debug, log_info, log_success, log_warn
+from .logging_utils import Colors, _colorize, log_debug, log_info, log_success, log_warn
 from .platform_utils import expand_path
 
 DEFAULT_CERT_FILE = "~/.ssh/scadev-cert.pub"
@@ -158,3 +159,68 @@ def ensure_certificate(ssh_cmd: list[str], agent_socks: Iterable[str | None],
     description = _describe(path)
     log_success(f"Got SSH certificate {path}" + (f" for {description}" if description else ""))
     return True
+
+
+def _cert_info(path: Path) -> dict[str, str | list[str]]:
+    """Fields of ssh-keygen -L: type, key_id, valid_from, valid_to, principals, ca."""
+    try:
+        out = subprocess.run(["ssh-keygen", "-L", "-f", str(path)], capture_output=True,
+                             text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    info: dict[str, str | list[str]] = {"principals": []}
+    in_principals = False
+    for line in out.splitlines():
+        text = line.strip()
+        if in_principals:
+            if ":" in text:
+                in_principals = False
+            elif text:
+                info["principals"].append(text)  # type: ignore[union-attr]
+                continue
+        if text.startswith("Type:"):
+            info["type"] = text.split(":", 1)[1].strip().split()[0]
+        elif text.startswith("Key ID:"):
+            info["key_id"] = text.split(":", 1)[1].strip().strip('"')
+        elif text.startswith("Signing CA:"):
+            info["ca"] = text.split(":", 1)[1].strip().split(" (using")[0]
+        elif text.startswith("Valid:") and " to " in text:
+            span = text.split(":", 1)[1].strip()
+            info["valid_from"] = span.split(" to ")[0].removeprefix("from ").strip()
+            info["valid_to"] = span.rsplit(" to ", 1)[1].strip()
+        elif text.startswith("Principals:"):
+            in_principals = True
+    return info
+
+
+def show_certificate() -> None:
+    """Print a prominent summary of the current SSH certificate (or that there is none)."""
+    path = cert_file()
+    if path is None:
+        return
+    head = _colorize("SSH certificate", Colors.BOLD)
+    if not path.exists():
+        log_warn(f"{head}: none ({path}) - jump hosts that need certificates will refuse you")
+        return
+    info = _cert_info(path)
+    if not info.get("valid_to"):
+        log_warn(f"{head}: {path} is not readable as a certificate")
+        return
+    try:
+        end = time.mktime(time.strptime(str(info["valid_to"]), "%Y-%m-%dT%H:%M:%S"))
+        left = end - time.time()
+    except ValueError:
+        left = 0.0
+    if left <= 0:
+        state = _colorize("EXPIRED", Colors.RED, bold=True)
+    else:
+        hours, minutes = int(left // 3600), int(left % 3600 // 60)
+        color = Colors.GREEN if left > 3600 else Colors.YELLOW
+        state = _colorize(f"valid for {hours}h {minutes:02d}m", color, bold=True)
+    principals = ", ".join(info.get("principals", [])) or "-"  # type: ignore[arg-type]
+    print(f"{_colorize('┌', Colors.CYAN)} {head}  {state}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   principals  {_colorize(principals, Colors.CYAN, bold=True)}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   valid       {info.get('valid_from', '?')} -> {info['valid_to']}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   key ID      {info.get('key_id', '?')}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   CA          {info.get('ca', '?')}", file=sys.stderr, flush=True)
+    print(f"{_colorize('└', Colors.CYAN)}   file        {path}", file=sys.stderr, flush=True)

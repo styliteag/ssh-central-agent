@@ -21,7 +21,7 @@ from .connection import (
     determine_security_level, start_remote_agent,
     check_existing_connections, validate_local_agent, key_server_ssh_cmd
 )
-from .certificate import cert_file, ensure_certificate, needs_certificate
+from .certificate import cert_file, ensure_certificate, needs_certificate, show_certificate
 from .multiplexer import setup_python_multiplexer
 from .socket_utils import verify_socket_working, resolve_socket_path, list_agent_keys
 from .process import kill_if_exists, find_socket_owner_pid, kill_mux_for_socket
@@ -754,6 +754,7 @@ def setup_new_connection(
         log_info(f"Verifying with: 'SSH_AUTH_SOCK={expanded_mux_sock} ssh-add -l'")
         log_success("You can now use this key (even not in this SUBSHELL, thanks to .ssh/config magic)")
         _log_agent_keys(expanded_mux_sock)
+        show_certificate()
     else:
         log_error(f"Remote agent socket not available: {expanded_sca_sock}")
         log_debug(f"Socket exists: {Path(expanded_sca_sock).exists()}")
@@ -941,6 +942,7 @@ def use_existing_connection(
     # Show available keys
     log_info(f"Verifying with: 'SSH_AUTH_SOCK={final_sock} ssh-add -l'")
     _log_agent_keys(final_sock)
+    show_certificate()
 
     # Return None for PIDs since we didn't start them (they're from existing connection)
     return {
