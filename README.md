@@ -414,6 +414,8 @@ For admins, in [docs/](docs/):
 | [recipe-jump-hosts.md](docs/recipe-jump-hosts.md) | creating and replacing jump hosts |
 | [operations.md](docs/operations.md) | what each restart breaks, maintenance order, server troubleshooting |
 | [move-key-server.md](docs/move-key-server.md) | moving the key server to a new machine |
+| [checklists.md](docs/checklists.md) | new user, removing a user, key rotation, card replacement |
+| [decisions.md](docs/decisions.md) | why it is built this way, and the rejected alternatives |
 
 ## macOS Notes
 
