@@ -60,6 +60,7 @@ SETTINGS_DEFAULTS = {
     "jump_sources": ["127.0.0.1"],  # addresses allowed to reach the jump hosts (key server)
     "jump_nameservers": [],  # /etc/resolv.conf on jump hosts (glibc uses at most 3); empty: not managed
     "jump_search": [],
+    "manage_keys": True,  # false: users' authorized_keys belong to another tool (e.g. ssm); not checked or written
 }
 
 
@@ -498,6 +499,8 @@ def validate_settings(s: dict) -> list[str]:
     for k in ("principals_file", "ca_public_key", "shell"):
         if not isinstance(s[k], str) or not PATH_RE.match(s[k]):
             errors.append(f"settings: {k} must be an absolute path, got {s[k]!r}")
+    if not isinstance(s["manage_keys"], bool):
+        errors.append(f"settings: manage_keys must be true or false, got {s['manage_keys']!r}")
     if not _is_port(s["jump_port"]):
         errors.append(f"settings: jump_port must be 1..65535, got {s['jump_port']!r}")
     return errors + _network_errors("settings: jump_", s["jump_sources"], s["jump_nameservers"], s["jump_search"])
@@ -593,6 +596,11 @@ def all_groups(cfg: dict) -> list[str]:
     return [f"level-{n}" for n in range(1, cfg["settings"]["levels"] + 1)] + sorted(cfg["groups"])
 
 
+def _user_state(fullname: str, keys: list[str], manage_keys: bool) -> dict:
+    """Desired state of one account; without "keys" the node leaves its authorized_keys alone."""
+    return {"fullname": fullname, "keys": keys} if manage_keys else {"fullname": fullname}
+
+
 def desired_key_server(cfg: dict) -> dict:
     members = {g: [] for g in all_groups(cfg)}
     for user in cfg["users"]:
@@ -601,7 +609,8 @@ def desired_key_server(cfg: dict) -> dict:
     s = cfg["settings"]
     return {
         "shell": s["shell"],
-        "users": {n: {"fullname": u.get("fullname", ""), "keys": u.get("keys", [])} for n, u in cfg["users"].items()},
+        "users": {n: _user_state(u.get("fullname", ""), u.get("keys", []), s["manage_keys"])
+                  for n, u in cfg["users"].items()},
         "absent_users": cfg["removed_users"],
         "groups": members,
         "files": [{"path": s["principals_file"], "mode": "0644",
@@ -636,8 +645,8 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
         if not p:
             absent.add(user)
             continue
-        users[user] = {"fullname": u.get("fullname", ""),
-                       "keys": u.get("keys", []) if h.get("personal_keys", False) else []}
+        users[user] = _user_state(u.get("fullname", ""), u.get("keys", []) if h.get("personal_keys", False) else [],
+                                  s["manage_keys"])
         files.append({"path": f"/etc/ssh/sca-principals/{user}", "content": "".join(x + "\n" for x in p)})
         keep.add(user)
     ca = read_ca_keys(s["ca_public_key"])
