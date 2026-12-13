@@ -149,10 +149,10 @@ def determine_security_level(
 
         ssh_output = result.stdout + result.stderr
 
-        # Parse output for level-* groups
-        # Format: level-1, level-2, etc.
-        level_pattern = r'level-(\d+)'
-        matches = re.findall(level_pattern, ssh_output)
+        # The level comes from what `groups` printed: whole words "level-N" on stdout.
+        # Text on stderr (a banner, a warning) or inside another word never counts.
+        matches = [word[len("level-"):] for word in result.stdout.split()
+                   if re.fullmatch(r"level-[1-9]", word)]
 
         if not matches:
             log_error("Could not determine your security level. Check your SSH connection.")

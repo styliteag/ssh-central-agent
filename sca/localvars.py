@@ -112,6 +112,20 @@ def _check_port(port: Any, entry: str) -> Any:
     return port
 
 
+# A key server host ends up in a shell command (the reachability probe in "Match exec") and the
+# user name in ssh options and a shell "export" line, so both must have their plain form.
+_HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?|[0-9A-Fa-f:.]{2,45})$")
+_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+_NUMBER_RE = re.compile(r"^[0-9]{1,3}(?:\.[0-9]{1,3})?$")
+
+
+def _check_host(host: str, entry: str) -> str:
+    """Return host unchanged if it is a host name or an IP address."""
+    if not _HOST_RE.match(host):
+        raise LocalvarsError(f"sca_key_server entry {entry!r}: {host!r} is not a host name or IP address")
+    return host
+
+
 def parse_key_servers(value: Any, default_port: Any) -> list[dict[str, Any]]:
     """
     Split sca_key_server (one entry or a list) into host/port dicts.
@@ -129,7 +143,7 @@ def parse_key_servers(value: Any, default_port: Any) -> list[dict[str, Any]]:
             raise LocalvarsError(f"sca_key_server entry {text!r} has no port and sca_key_server_port is not set")
         else:
             host, port = text, default_port
-        servers.append({"host": host.strip("[]"), "port": _check_port(port, text)})
+        servers.append({"host": _check_host(host.strip("[]"), text), "port": _check_port(port, text)})
     if not servers:
         raise LocalvarsError("sca_key_server is empty")
     return servers
@@ -140,6 +154,11 @@ def derive_facts(variables: dict[str, Any], repo_dir: Path) -> dict[str, Any]:
     if "sca_key_server" not in variables:
         raise LocalvarsError("sca_key_server is not set in localvars.yml")
     servers = parse_key_servers(variables["sca_key_server"], variables.get("sca_key_server_port"))
+    if not _USER_RE.match(str(variables.get("remote_username", ""))):
+        raise LocalvarsError(f"remote_username {variables.get('remote_username')!r} is not a login name")
+    if not _NUMBER_RE.match(str(variables.get("sca_key_server_probe_timeout", ""))):
+        raise LocalvarsError("sca_key_server_probe_timeout must be a number of seconds, "
+                             f"got {variables.get('sca_key_server_probe_timeout')!r}")
     return {
         **variables,
         "playbook_dir": str(repo_dir),

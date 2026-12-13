@@ -655,7 +655,7 @@ cert_needs_renewal() {
 # ensure_certificate "<ssh command>" <agent socket>... ; the identity file's .pub is offered too
 ensure_certificate() {
     local ssh_cmd="$1"; shift
-    local f keys sock out err rc cert msg tmp desc
+    local f keys sock out err rc cert msg tmp desc cert_fp
     # The key server login may use the identity file even when an agent exists
     local id_file="${IDENTITY_FILE:-$(find_identity_file)}"
     if ! f=$(cert_file_path); then
@@ -696,7 +696,19 @@ ensure_certificate() {
     rm -f "$err"
     mkdir -p "$(dirname "$f")"
     tmp=$(mktemp "$(dirname "$f")/.scadev-cert.XXXXXX") || { log_warn "Could not write the SSH certificate to $f"; return 1; }
-    echo "$cert" > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; log_warn "Could not write the SSH certificate to $f"; return 1; }
+    echo "$cert" > "$tmp" && chmod 0600 "$tmp" || { rm -f "$tmp"; log_warn "Could not write the SSH certificate to $f"; return 1; }
+    # Keep only a user certificate for a key that was offered; anything else the key
+    # server sent would at best be useless, and the current certificate stays in place.
+    cert_fp=$(ssh-keygen -L -f "$tmp" 2>/dev/null | awk '
+        /^[[:space:]]*Type:/ { user = ($0 ~ /user certificate[[:space:]]*$/) }
+        /^[[:space:]]*Public key:/ { fp = $NF }
+        END { if (user && fp ~ /^SHA256:/) print fp }')
+    if [ -z "$cert_fp" ] || ! echo "$keys" | ssh-keygen -l -f - 2>/dev/null | awk -v fp="$cert_fp" '$2 == fp { found = 1 } END { exit !found }'; then
+        rm -f "$tmp"
+        log_warn "The key server sent a certificate that is not for one of your keys; ignored"
+        return 1
+    fi
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; log_warn "Could not write the SSH certificate to $f"; return 1; }
     desc=$(ssh-keygen -L -f "$f" 2>/dev/null | awk '
         /^[[:space:]]*Valid:/ && / to / { sub(/.* to /, ""); until = $0 }
         /^[[:space:]]*Principals:/ { p = 1; next }
@@ -887,7 +899,7 @@ EOF_STATUS
 
 # Determine user security level
 determine_security_level() {
-    local ssh_cmd ssh_output ssh_exit_code my_level key_server
+    local ssh_cmd ssh_output ssh_stdout ssh_err ssh_exit_code my_level key_server
 
     key_server=$(resolve_key_server)
     if [ -n "$key_server" ]; then
@@ -897,8 +909,11 @@ determine_security_level() {
     ssh_cmd=$(key_server_ssh_cmd)
     log_debug "Determining security level with: $ssh_cmd"
     
-    ssh_output=$(eval "$ssh_cmd -o \"SetEnv SCA_NOLEVEL=1\" sca-key groups 2>&1")
+    ssh_err=$(mktemp)
+    ssh_stdout=$(eval "$ssh_cmd -o \"SetEnv SCA_NOLEVEL=1\" sca-key groups" 2>"$ssh_err")
     ssh_exit_code=$?
+    ssh_output="$ssh_stdout$(cat "$ssh_err" 2>/dev/null)"
+    rm -f "$ssh_err"
     
     if [ "$ssh_exit_code" -ne 0 ]; then
         log_error "SSH connection failed with exit code $ssh_exit_code"
@@ -906,7 +921,9 @@ determine_security_level() {
         return 1
     fi
     
-    my_level=$(echo "$ssh_output" | grep "level-" | grep -o -E "level-([0-9]*)" | cut -d"-" -f2 | sort -u | tail -1)
+    # The level comes from what `groups` printed: whole words "level-N" on stdout.
+    # Text on stderr (a banner, a warning) or inside another word never counts.
+    my_level=$(printf '%s\n' "$ssh_stdout" | tr -s ' \t' '\n\n' | grep -E '^level-[1-9]$' | cut -d"-" -f2 | sort -n | tail -1)
     
     if [ -z "$my_level" ]; then
         log_error "Could not determine your security level. Check your SSH connection."

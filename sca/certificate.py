@@ -71,6 +71,35 @@ def _public_keys(agent_socks: Iterable[str | None], identity_file: str | None) -
     return unique[:32]
 
 
+def _fingerprints(keys: list[str]) -> set[str]:
+    """SHA256 fingerprints of public key lines (ssh-keygen -l); empty if they cannot be read."""
+    try:
+        out = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input="\n".join(keys) + "\n",
+                             capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {fields[1] for fields in (line.split() for line in out.splitlines())
+            if len(fields) > 1 and fields[1].startswith("SHA256:")}
+
+
+def _certifies_one_of(path: Path, keys: list[str]) -> bool:
+    """True if path holds a user certificate for one of the given public keys."""
+    try:
+        out = subprocess.run(["ssh-keygen", "-L", "-f", str(path)], capture_output=True,
+                             text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    is_user_cert = False
+    fingerprint = ""
+    for line in out.splitlines():
+        text = line.strip()
+        if text.startswith("Type:"):
+            is_user_cert = text.endswith("user certificate")
+        elif text.startswith("Public key:"):
+            fingerprint = text.split()[-1]
+    return is_user_cert and fingerprint.startswith("SHA256:") and fingerprint in _fingerprints(keys)
+
+
 def _describe(path: Path) -> str:
     """'principal, principal (valid until …)' from ssh-keygen -L, best effort."""
     try:
@@ -151,6 +180,12 @@ def ensure_certificate(ssh_cmd: list[str], agent_socks: Iterable[str | None],
         with os.fdopen(fd, "w") as f:
             f.write(cert + "\n")
         os.chmod(tmp, 0o600)  # 0644 makes ssh warn when it tries the file as a private key
+        # Keep only a user certificate for a key that was offered; anything else the key
+        # server sent would at best be useless, and the current certificate stays in place.
+        if not _certifies_one_of(Path(tmp), keys):
+            Path(tmp).unlink(missing_ok=True)
+            log_warn("The key server sent a certificate that is not for one of your keys; ignored")
+            return False
         os.replace(tmp, path)
     except OSError as e:
         Path(tmp).unlink(missing_ok=True)

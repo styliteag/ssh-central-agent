@@ -8,7 +8,7 @@ if [ $# -eq 0 ]; then
 fi
 
 FILE=kunden
-if [ -w hosts/$1 ] ; then
+if [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]] && [ -w "hosts/$1" ] ; then
   FILE=$1
   shift
 fi
@@ -18,8 +18,16 @@ HOSTNAME="${2:-$HOST}"
 PORT="${3:-22}"
 USER="${4:-root}"
 
+# Each value becomes part of a line in the ssh config: it must be one plain word.
+# Anything else (a space, a newline, an option) would add or change other settings.
+bad() { echo "addhost: $1 is not valid: '$2'" >&2; exit 1; }
+[[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || bad "name" "$HOST"
+[[ "$HOSTNAME" =~ ^[A-Za-z0-9:][A-Za-z0-9._:-]*$ ]] || bad "host name or IP address" "$HOSTNAME"
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || bad "port" "$PORT"
+[[ "$USER" =~ ^[A-Za-z0-9_][A-Za-z0-9._@-]*$ ]] || bad "user" "$USER"
+
 echo "Adding to hosts/$FILE"
-tee -a hosts/$FILE <<EOF
+tee -a "hosts/$FILE" <<EOF
 #
 # Autoadded $FILE $HOST $IP $PORT $USER
 Host $HOST ${HOST}_* sca-${HOST} sca-${HOST}_*
