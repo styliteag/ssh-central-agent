@@ -31,6 +31,11 @@ socket = "/run/sca-ca/broker.sock"
 # the CA agent on the vTPM backend: host = a [[remote]] ssh alias or name
 ca_backend = { host = "vtpm", unit = "sca-ca-agent" }
 
+# Optional: the watch on the CA host (sca-ca-watch, see the server README). Its findings are
+# shown (last year, at most 50) in "Certificate broker" and on ca-watch.html. ssh = alias of the CA host for root.
+[ca_watch]
+ssh = "vtpm"
+
 [sca_manage]
 command = "/usr/local/sbin/sca-manage"   # remove to hide the panel
 every = 300                               # seconds between checks (they SSH to every node)

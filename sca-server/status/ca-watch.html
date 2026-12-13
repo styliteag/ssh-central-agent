@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CA watch</title>
+<style>
+/* same plain theme (light/dark) as the status page */
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9; --text: #17181c; --dim: #6a6d78; --panel: #fff; --line: #e3e5ea; --head: #f0f2f5;
+  --okc: #1f8a5b; --warnc: #b7791f; --critc: #c53030; --nac: #8a8d96; --accent: #2f5bd0;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121317; --text: #e7e8ec; --dim: #9497a3; --panel: #1b1c22; --line: #2c2e36; --head: #22242b;
+          --okc: #3fbf86; --warnc: #e0a43a; --critc: #f0605a; --nac: #6d707a; --accent: #7fa4ff; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body { font: 15px/1.45 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif; }
+.frame { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
+.top .title { font-size: 1.5rem; font-weight: 700; }
+.side { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; margin: 6px 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.side a { color: var(--accent); text-decoration: none; font-size: .92rem; }
+.side a:hover { text-decoration: underline; }
+.side .stamp { margin-left: auto; color: var(--dim); font-size: .85rem; }
+.state { display: flex; align-items: baseline; gap: 16px; margin: 0 0 16px; flex-wrap: wrap; }
+.state .word { font-size: 1.9rem; font-weight: 700; color: var(--nac); }
+.state .word.ok { color: var(--okc); } .state .word.warn { color: var(--warnc); } .state .word.crit { color: var(--critc); }
+.state .sub { color: var(--dim); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; align-items: start; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0 14px 12px; }
+section h2 { margin: 0 -14px 10px; padding: 8px 14px; font-size: .95rem; background: var(--head); border-bottom: 1px solid var(--line);
+  border-radius: 10px 10px 0 0; }
+section.wide { grid-column: 1 / -1; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; color: var(--dim); font-weight: 600; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+td { padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: none; }
+td.t { white-space: nowrap; font-variant-numeric: tabular-nums; width: 1%; padding-right: 18px; }
+td.none { color: var(--dim); }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 0; }
+.kv dt { color: var(--dim); }
+.kv dd { margin: 0; }
+p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="top"><div class="title" id="title">CA watch</div></div>
+  <nav class="side">
+    <a href="./">← Status page</a>
+    <span class="stamp">Data from <span id="stamp">—</span></span>
+  </nav>
+  <div class="state"><span class="word" id="word">Loading …</span><span class="sub" id="sub"></span></div>
+  <div class="grid">
+    <section><h2>Watch</h2>
+      <dl class="kv">
+        <dt>Service on the CA host</dt><dd id="f-active">—</dd>
+        <dt>Watching since</dt><dd id="f-since">—</dd>
+        <dt>Certificates checked</dt><dd id="f-issued">—</dd>
+        <dt>Last certificate</dt><dd id="f-last">—</dd>
+      </dl>
+    </section>
+    <section><h2>What is reported</h2>
+      <p class="note" style="margin-top:0">A certificate the CA signed that does not fit the list kept on the CA host: an unknown account, a principal the account may not get, or a key not seen before for the account (once per key).</p>
+    </section>
+    <section class="wide"><h2>Findings (last year, newest first)</h2>
+      <table><thead><tr><th>When</th><th>Finding</th></tr></thead><tbody id="rows"></tbody></table>
+    </section>
+  </div>
+</div>
+<script>
+function $(id) { return document.getElementById(id); }
+function fmt(t) { return t ? new Date(t * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" }) : "never"; }
+function state(cls, word, sub) { $("word").className = "word " + cls; $("word").textContent = word; $("sub").textContent = sub || ""; }
+function show(d) {
+  if (d.title) { $("title").textContent = d.title + " · CA watch"; document.title = d.title + " · CA watch"; }
+  $("stamp").textContent = fmt(d.generated);
+  if (!d.ca_watch) { state("warn", "Not set up", "add [ca_watch] to the collector's status.toml"); return; }
+  var w = d.ca_watch;
+  var n = w.findings.length;
+  if (n) state("crit", n + (n === 1 ? " finding" : " findings"), "look at each one below");
+  else if (w.active !== true) state("warn", "Not running", "the watch is stopped or the CA host could not be asked");
+  else state("ok", "No findings", "every certificate fitted the list");
+  $("f-active").textContent = w.active === true ? "running" : w.active === false ? "not running" : "unknown";
+  $("f-since").textContent = fmt(w.since);
+  $("f-issued").textContent = w.issued == null ? "—" : w.issued;
+  $("f-last").textContent = fmt(w.last_issued);
+  var rows = $("rows"); rows.replaceChildren();
+  for (var i = n - 1; i >= 0; i--) {
+    var tr = document.createElement("tr"), a = document.createElement("td"), b = document.createElement("td");
+    a.className = "t"; a.textContent = fmt(w.findings[i].t); b.textContent = w.findings[i].text;
+    tr.append(a, b); rows.append(tr);
+  }
+  if (!n) { var e = document.createElement("tr"), c = document.createElement("td"); c.colSpan = 2; c.className = "none"; c.textContent = "None."; e.append(c); rows.append(e); }
+}
+function load() {
+  fetch("status.json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(show).catch(function () {
+    state("warn", "No data", "status.json could not be read");
+  });
+}
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>

@@ -74,7 +74,7 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
       <table><thead><tr><th>Host</th><th>Role</th><th class="n">Uptime</th><th>Kernel</th><th>Failed units</th><th>Watched units</th><th>Reboot</th><th>Time</th><th>State</th></tr></thead><tbody id="re"></tbody></table></section>
     <section id="reach"><h2><span>Reachability</span><span id="tc-s"></span></h2>
       <table><thead><tr><th>Target</th><th class="n">ms</th><th>State</th></tr></thead><tbody id="tc"></tbody></table></section>
-    <section id="certs"><h2><span>Certificate broker</span><span id="br-s"></span></h2><dl class="kv" id="br"></dl></section>
+    <section id="certs"><h2><span>Certificate broker</span><span id="br-s"></span></h2><dl class="kv" id="br"></dl><p id="cw-link" hidden><a href="ca-watch.html">CA watch: all findings</a></p></section>
     <section id="sync" class="wide" hidden><h2><span>sca-manage</span><span id="sm-s"></span></h2>
       <table><thead><tr><th>Node</th><th>Pending changes</th><th>State</th></tr></thead><tbody id="sm"></tbody></table></section>
   </div>
@@ -179,10 +179,15 @@ function render(d) {
   const B = d.broker; const cab = B.ca_backend || {};
   const caHost = d.remote.find((r) => r.ssh === cab.host || r.name === cab.host);
   const caState = caHost && cab.unit ? (caHost.units || {})[cab.unit] : null;
-  const bst = !B.socket || (L.units || {})[B.unit] !== "active" || (caState && caState !== "active") ? "crit" : B.errors_24h ? "warn" : "ok";
+  const W = d.ca_watch; const wf = W ? W.findings : [];
+  $("cw-link").hidden = !W;
+  const bst = !B.socket || (L.units || {})[B.unit] !== "active" || (caState && caState !== "active") || wf.length ? "crit"
+    : B.errors_24h || (W && W.active !== true) ? "warn" : "ok";
   states.push(head("br-s", bst));
   kv($("br"), [["Socket", B.socket ? "listening" : "missing"], ["Issued (24 h)", B.issued_24h], ["Last issued", ago(B.last_issued)],
-    ["Errors (24 h)", B.errors_24h], ["CA backend", caState ? (cab.host + ": " + cab.unit + " " + caState) : "—"]]);
+    ["Errors (24 h)", B.errors_24h], ["CA backend", caState ? (cab.host + ": " + cab.unit + " " + caState) : "—"],
+    ...(W ? [["CA watch", W.active === true ? "running" : W.active === false ? "not running" : "unknown"],
+      ["Watch findings (1 year)", wf.length ? wf.length + " — last: " + wf[wf.length - 1].text + " (" + ago(wf[wf.length - 1].t) + ")" : "none"]] : [])]);
   // sca-manage (optional)
   const S = d.sca_manage; $("sync").hidden = !S;
   if (S) {

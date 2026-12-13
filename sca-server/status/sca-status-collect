@@ -205,6 +205,34 @@ def broker(cfg: dict) -> dict:
             "ca_backend": c.get("ca_backend", {})}
 
 
+def ca_watch(cfg: dict) -> dict | None:
+    """Result of sca-ca-watch on the CA host (it compares issued certificates with its own list)."""
+    c = cfg.get("ca_watch")
+    if not c:
+        return None
+    unit, state = c.get("unit", "sca-ca-watch"), c.get("state", "/var/lib/sca-ca-watch/state.json")
+    _rc, out = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "--", c["ssh"],
+                    f"systemctl is-active {unit}; cat {state}"], timeout=20)
+    first, _, rest = out.partition("\n")
+    d: dict = {"active": first.strip() == "active" if first.strip() else None, "since": None, "issued": None,
+               "last_issued": None, "findings": []}
+    try:
+        st = json.loads(rest)
+    except ValueError:
+        return d
+    if not isinstance(st, dict):
+        return d
+    for k in ("since", "issued", "last_issued"):
+        if isinstance(st.get(k), int) and not isinstance(st.get(k), bool):
+            d[k] = st[k]
+    year = time.time() - 365 * 86400
+    for f in st.get("findings") if isinstance(st.get("findings"), list) else []:
+        if isinstance(f, dict) and isinstance(f.get("t"), int) and isinstance(f.get("text"), str) and f["t"] >= year:
+            d["findings"].append({"t": f["t"], "text": "".join(ch if ch.isprintable() else "?" for ch in f["text"])[:160]})
+    d["findings"] = d["findings"][-50:]
+    return d
+
+
 def sca_manage(cfg: dict) -> dict | None:
     c = cfg.get("sca_manage", {})
     cmd = c.get("command")
@@ -268,7 +296,7 @@ def check_config(cfg: dict) -> list[str]:
     def units(v) -> bool:
         return isinstance(v, list) and len(v) <= 100 and all(text(u, UNIT_RE) for u in v)
 
-    top = {"title", "output", "local", "levels", "netbird", "broker", "sca_manage", "users", "remote", "tcp"}
+    top = {"title", "output", "local", "levels", "netbird", "broker", "ca_watch", "sca_manage", "users", "remote", "tcp"}
     want(set(cfg) <= top, f"unknown key {', '.join(sorted(set(cfg) - top))}")
     want(text(cfg.get("title", "")), "title must be text")
     want(text(cfg.get("output", "/x"), PATH_RE), "output must be an absolute path")
@@ -289,6 +317,11 @@ def check_config(cfg: dict) -> list[str]:
     b = t.get("ca_backend", {})
     want(isinstance(b, dict) and set(b) <= {"host", "unit"} and all(text(v, TOKEN_RE) for v in b.values()),
          "[broker] ca_backend must be { host, unit }")
+    if "ca_watch" in cfg:
+        t = table("ca_watch", {"ssh", "unit", "state"})
+        want(text(t.get("ssh"), SSH_RE), "[ca_watch] ssh must be an ssh alias or host name")
+        want(text(t.get("unit", "x"), UNIT_RE), "[ca_watch] unit must be a unit name")
+        want(text(t.get("state", "/x"), PATH_RE), "[ca_watch] state must be an absolute path")
     t = table("sca_manage", {"command", "every", "cache"})
     want("command" not in t or text(t["command"], PATH_RE), "[sca_manage] command must be an absolute path")
     want(number(t.get("every", 300), 30, 86400), "[sca_manage] every must be 30..86400 seconds")
@@ -331,6 +364,7 @@ def main() -> int:
         "levels": levels(cfg),
         "netbird": netbird(cfg),
         "broker": broker(cfg),
+        "ca_watch": ca_watch(cfg),
         "remote": [remote_host(r, days, service_users) for r in cfg.get("remote", [])],
         "tcp": [tcp_entry(t["label"], t["host"], int(t["port"])) for t in cfg.get("tcp", [])],
         "sca_manage": sca_manage(cfg),
