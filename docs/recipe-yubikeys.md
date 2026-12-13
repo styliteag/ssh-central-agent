@@ -61,11 +61,13 @@ Example unit: [`sca-server/key-server/contrib/virtualhereclient.service`](../sca
 
 - Attach the cards with the client's persistent auto-use, not with `USE` commands from cron:
   each client restart detaches all cards for 10-20 s.
-- **Restrict the client's IPC files to root.** The VirtualHere client controls itself through
-  files in `/tmp` that are world-writable by default. Every SCA user has a shell on the key
-  server, so any of them could detach the YubiKeys or attach them to another machine. The
-  example unit fixes this in `ExecStartPost`; check after every client upgrade that a normal
-  user cannot run `vhclientx86_64 -t LIST`.
+- **Hide the client's IPC files from other users.** The VirtualHere client controls itself
+  through files in `/tmp` that it creates world-writable. Every SCA user has a shell on the key
+  server, so any of them could detach the YubiKeys or attach them to another machine, or create
+  the paths first and own them. Run the client with `PrivateTmp=yes` (as the example unit
+  does): its `/tmp` is then a directory only root can enter. Root runs client commands with
+  `nsenter -t <client PID> -m vhclientx86_64 -t LIST`. Check as a normal user that
+  `vhclientx86_64 -t LIST` fails, also after pre-creating `/tmp/vhclient` as a FIFO.
 
 ## Keep the hub boring
 

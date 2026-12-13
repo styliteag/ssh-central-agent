@@ -5,11 +5,15 @@
 #   /root/.vhui: hub address and "auto use" entries, set once via the client's -t commands).
 #   Do not re-issue USE commands from cron: every client restart detaches all cards and
 #   interrupts every level's YubiKey key for 10-20 s.
-# - SECURITY: the client controls itself through IPC files in /tmp that are world-writable by
-#   default. Every SCA user has a shell on the key server, so any of them could detach the
-#   YubiKeys or attach them elsewhere. ExecStartPost restricts them to root. The file names
-#   depend on the client version: re-check after every client upgrade
-#   (ls -l /tmp/vhclient*; as a normal user, `vhclientx86_64 -t LIST` must fail).
+# - SECURITY: the client controls itself through IPC files in /tmp (/tmp/vhclient,
+#   /tmp/vhclient_response, /tmp/vhclient_ipc/socket) and creates them world-writable (0666/0777)
+#   itself, so a umask does not help. Every SCA user has a shell on the key server and could
+#   detach the YubiKeys or attach them elsewhere, or pre-create these paths before a client
+#   (re)start. PrivateTmp=yes gives the client its own /tmp that no other user can reach.
+#   Root talks to the client inside its namespace:
+#     nsenter -t "$(systemctl show -p MainPID --value virtualhereclient)" -m vhclientx86_64 -t LIST
+#   Check: as a normal user, `vhclientx86_64 -t LIST` must fail with a connect error, also after
+#   that user created /tmp/vhclient and /tmp/vhclient_response as FIFOs.
 # - The config file may hold licence data: keep it out of any repository.
 
 [Unit]
@@ -23,7 +27,8 @@ Environment=HOME=/root
 ExecStart=/usr/sbin/vhclientx86_64 -n -c /root/.vhui -l OSEventLog
 Restart=always
 RestartSec=5
-ExecStartPost=-/bin/sh -c 'for i in $(seq 15); do [ -S /tmp/vhclient_ipc/socket ] && [ -p /tmp/vhclient ] && break; sleep 1; done; chmod 600 /tmp/vhclient /tmp/vhclient_response /tmp/vhclient_ipc/socket; chmod 700 /tmp/vhclient_ipc'
+PrivateTmp=yes
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

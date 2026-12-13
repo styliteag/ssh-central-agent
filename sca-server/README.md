@@ -519,10 +519,11 @@ sca-manage apply [--host NAME] [--yes]
    target's `MaxAuthTries`. Keep only a few keys per level.
 7. **Do not print yubikey-agent unit lines or key comments in shared logs:** they can contain
    card serials.
-8. **USB-over-IP client IPC files are world-writable by default** (VirtualHere: `/tmp/vhclient*`).
-   Every SCA user has a shell on the key server and could detach the YubiKeys or attach them
-   elsewhere. Restrict them to root after each client start, as
-   `key-server/contrib/virtualhereclient.service` does; re-check after client upgrades.
+8. **USB-over-IP client IPC files are world-writable** (VirtualHere: `/tmp/vhclient*`, created
+   0666 by the client itself). Every SCA user has a shell on the key server and could detach the
+   YubiKeys or attach them elsewhere, or pre-create the paths before a client restart. Run the
+   client with `PrivateTmp=yes`, as `key-server/contrib/virtualhereclient.service` does; root
+   then reaches it with `nsenter`. A `chmod` after start is not enough (race, pre-created files).
 
 ## Post-quantum keys
 
