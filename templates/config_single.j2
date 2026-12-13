@@ -21,8 +21,8 @@ IgnoreUnknown WarnWeakCrypto
 WarnWeakCrypto no
 
 {# sca_key_servers, first_key_server, single_key_server, multi_key_server and
-   use_my_ssh_key are derived from localvars.yml by sca/localvars.py:derive_facts
-   (and the set_fact task in playbook.yml). Keep this template to the subset
+   use_my_ssh_key are derived from localvars.yml by sca/localvars.py:derive_facts.
+   Keep this template to the subset
    that sca/template.py renders; its docstring lists it. #}
 Host sca-key sca-key_my sca-key_local sca-key_org sca-key_direct sca-key_mux
     Tag sca-key

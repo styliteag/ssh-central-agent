@@ -33,8 +33,8 @@ inside `~/.ssh`. Treat every state-changing command accordingly.
 | `sshagentmux.py` | **source** (standalone twin of `sca/agentmux.py`) | directly, mirror twin |
 | `functions.sh` | **source** (legacy bash implementation) | directly, only for user-visible parity |
 | `templates/*.j2` | **source** | directly |
-| `sca/install.py` (+ `template.py`, `localvars.py`, `fileops.py`) | **source** (installer, replaces the playbook) | directly, mirror `playbook.yml` while it exists |
-| `playbook.yml`, `addhost` | **source** (`playbook.yml` is legacy, must stay output-identical to the installer) | directly |
+| `sca/install.py` (+ `template.py`, `localvars.py`, `fileops.py`) | **source** (installer; the Ansible playbook it replaced was removed) | directly |
+| `addhost` | **source** | directly |
 | `sca-server/` | **source** (server side: templates, `render.py`, docs; not used by the client) | directly; `config.env` and `out/` are gitignored. Uses `../sshagentmux.py`, no copy |
 | `hosts/*` | **private data**, live-included by `~/.ssh/config` | directly; never commit to this repo |
 | `localvars.yml` | **local config**, gitignored | directly; never commit |
@@ -42,7 +42,7 @@ inside `~/.ssh`. Treat every state-changing command accordingly.
 | `config_single`, `config_match`, `config` | **generated** from `templates/config_*.j2` | the template |
 | `*.bak`, `.sca-jump-level` | runtime artifacts | never |
 
-Rule of thumb: if a path is written by `sca/install.py`, appears as `dest:` in `playbook.yml` or in
+Rule of thumb: if a path is written by `sca/install.py` or appears in
 `.gitignore`, it is generated or private — find the template or leave it alone.
 Extra twist: `config_single` is **also patched at runtime** by
 `sca/config.py:patch_jump_aliases()`, so even reading it tells you less than
@@ -91,7 +91,7 @@ Added (follow these too):
 - **ruff on what you touched**: `.venv/bin/ruff check <changed files>` — no
   new findings.
 - **Never write outside the repo** except the scratchpad. `~/.ssh/config` and
-  rc files belong to the playbook, not to you.
+  rc files belong to the installer, not to you.
 
 ## Mistakes you will make here — named, with the rule that prevents each
 
@@ -111,10 +111,10 @@ Added (follow these too):
    *Rule: `logging_utils.log_*` only; bare `print()` to stdout is allowed
    solely in the existing `-e` env-output and `--list`/`--find` display paths.*
 
-4. **The eager install run.** You run `python3 -m sca.install` (or `ansible-playbook playbook.yml`) to
+4. **The eager install run.** You run `python3 -m sca.install` to
    "apply" a template change; it also rewrites `~/.ssh/config`, `~/.zshrc`,
    `~/.bashrc` and symlinks into `/opt/homebrew/bin`. *Rule: never run the
-   playbook unprompted; propose it, offer `--check --diff` first.*
+   installer unprompted; propose it, offer `--check --diff` first.*
 
 5. **The killer cleanup.** While debugging you run `sca --kill`, `pkill -f
    ragent`, or delete `~/.ssh/scadev-*` sockets — and sever the user's live
@@ -183,7 +183,7 @@ Added (follow these too):
 **Template / config change**:
 - [ ] Edit landed in `templates/*.j2` (not in a generated file)
 - [ ] All `-sca-magic-jump` markers and `SCA_*` env lines preserved unless explicitly changing them
-- [ ] Template stays inside the `sca/template.py` subset; new derived values added to both `localvars.py:derive_facts` and the `set_fact` tasks in `playbook.yml`
+- [ ] Template stays inside the `sca/template.py` subset; new derived values added to `localvars.py:derive_facts`
 - [ ] User informed that `python3 -m sca.install` must run; `--check --diff` output shown first if run at all
 - [ ] After regeneration: `ssh -G sca-key` and one `ssh -G <real host>` show expected `user`/`hostname`/`port`/`identityagent`
 - [ ] `grep '^Include' ~/.ssh/config` still shows order: `config_single` → `hosts/*` → `config_match`
@@ -193,7 +193,7 @@ Added (follow these too):
 - [ ] Host line matches pattern `Host <name> <name>_* sca-<name> sca-<name>_*`
 - [ ] `Tag sca-host` and `Tag File-<file>` present
 - [ ] Style matches neighbors in that file (lowercase `user`/`hostname`/`port`)
-- [ ] `ssh -G <name> | grep -E '^(user|hostname|port) '` returns the intended values (no playbook run needed — `hosts/*` is live-included)
+- [ ] `ssh -G <name> | grep -E '^(user|hostname|port) '` returns the intended values (no installer run needed — `hosts/*` is live-included)
 - [ ] `python3 -m sca --find <name>` (from repo root) displays the block
 - [ ] Not staged in this repo's git
 
@@ -217,7 +217,7 @@ SSH_AUTH_SOCK=<sock> ssh-add -l    (read-only agent probe)
 ```
 
 Only with explicit consent (state-changing or opens real connections):
-`python3 -m sca.install` / `ansible-playbook playbook.yml` (`--check` is read-only and safe), any `sca`
+`python3 -m sca.install` (`--check` is read-only and safe), any `sca`
 invocation that connects (`sca`, `sca <host>`, `--shell`, `--wait`, `-e` when
 no sockets exist yet), `sca --kill`, `pkill`, deleting sockets, `git commit`,
 `git push`, `./addhost` (appends to private hosts files).

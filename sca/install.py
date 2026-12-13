@@ -1,5 +1,5 @@
 """
-SCA installer: the Python replacement for playbook.yml (stdlib only).
+SCA installer (stdlib only). It replaced the Ansible playbook, which is gone.
 
     python3 -m sca.install [--check] [--diff]
 

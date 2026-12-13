@@ -182,7 +182,6 @@ ssh-add ~/.ssh/id_ed25519
    ./install.py --check --diff   # preview, writes nothing
    ./install.py
    ```
-   `ansible-playbook playbook.yml` still works and produces the same files.
 
    The installer changes files outside the repository. Run the preview first. It:
    - Generates `sca.py`, `sca.sh`, `config_single` and `config_match` in the repository

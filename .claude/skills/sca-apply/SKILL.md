@@ -1,6 +1,6 @@
 ---
 name: sca-apply
-description: Safely apply SCA configuration changes — SSH config templates, localvars.yml, host entries — with regeneration and verification. Use when editing templates/*.j2, adding or changing hosts, changing localvars, or when the user says "apply config", "regenerate", "run the playbook", "add host".
+description: Safely apply SCA configuration changes — SSH config templates, localvars.yml, host entries — with regeneration and verification. Use when editing templates/*.j2, adding or changing hosts, changing localvars, or when the user says "apply config", "regenerate", "run the installer", "add host".
 ---
 
 # SCA Apply — config change pipeline
@@ -10,16 +10,16 @@ classes have different blast radii.
 
 ## Step 0 — Classify the change
 
-| Class | Files | Needs playbook? | Blast radius |
+| Class | Files | Needs installer run? | Blast radius |
 |---|---|---|---|
 | **A: Host entry** | `hosts/*` | **No** — live-included by `~/.ssh/config` | One host |
 | **B: SSH config** | `templates/config_single.j2`, `templates/config_match.j2`, `localvars.yml` | Yes | Every SSH connection of the user |
-| **C: Entrypoints** | `templates/sca.py.j2`, `templates/sca.sh.j2`, `playbook.yml` | Yes | `sca` command itself + `/opt/homebrew/bin` symlinks + rc-files |
+| **C: Entrypoints** | `templates/sca.py.j2`, `templates/sca.sh.j2`, `sca/install.py` | Yes | `sca` command itself + `/opt/homebrew/bin` symlinks + rc-files |
 
 Never edit `config_single`, `config_match`, `config`, `sca.py`, `sca.sh`
 directly — they are generated and will be overwritten.
 
-## Class A: Host entry (no playbook needed)
+## Class A: Host entry (no installer run needed)
 
 1. Pick the right file in `hosts/` (customer/group; `kunden` is the default
    catch-all). New entries go via `./addhost [file] name [ip] [port] [user]`
@@ -51,7 +51,7 @@ directly — they are generated and will be overwritten.
 4. `hosts/` is a private repo/directory — commits there follow its own flow,
    never this repo's.
 
-## Class B/C: Template or localvars change (playbook required)
+## Class B/C: Template or localvars change (installer run required)
 
 1. **Edit the template**, preserving contract strings: every
    `L<n>-sca-magic-jump` alias, `SendEnv SCA_LEVEL SCA_NOLEVEL`, `SetEnv SCA_LOCALUSER`,
@@ -89,13 +89,13 @@ directly — they are generated and will be overwritten.
 
 - Generated files: restore from the scratchpad snapshot (or `*.bak`, which
   `patch_jump_aliases` maintains) — then fix the template, because the next
-  playbook run reapplies the mistake.
-- `~/.ssh/config` / rc-files: the playbook edits are line/block-based; show
+  installer run reapplies the mistake.
+- `~/.ssh/config` / rc-files: the installer's edits are line/block-based; show
   the user the exact lines before removing anything there manually.
 
 ## Hard rules
 
-- Playbook never runs without consent; `--check --diff` always runs before
+- The installer never runs without consent; `--check --diff` always runs before
   the real thing.
 - Template edit without post-regeneration verification is not "done" — it's
   "staged". Say so in your report.

@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-# Defaults, overridden by localvars.yml. Keep in sync with playbook.yml vars.
+# Defaults, overridden by localvars.yml.
 DEFAULTS: dict[str, Any] = {
     "remote_username": "change_in_localvars_yml",
     "my_ssh_key": "~/.ssh/id_unused",
