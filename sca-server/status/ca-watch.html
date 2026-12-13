@@ -45,6 +45,11 @@ td.none { color: var(--dim); }
 .kv dt { color: var(--dim); }
 .kv dd { margin: 0; }
 p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+td.nw { white-space: nowrap; }
+.c-ok { color: var(--okc); } .c-soon { color: var(--warnc); } .c-dim { color: var(--dim); }
+.h2sub { font-weight: 400; color: var(--dim); font-size: .85rem; margin-left: 12px; }
+td.pr { font-size: .88rem; }
 </style>
 </head>
 <body>
@@ -66,6 +71,10 @@ p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
     </section>
     <section><h2>What is reported</h2>
       <p class="note" style="margin-top:0">A certificate the CA signed that does not fit the list kept on the CA host: an unknown account, a principal the account may not get, or a key not seen before for the account (once per key).</p>
+    </section>
+    <section class="wide"><h2><span>Certificates valid now</span><span class="h2sub" id="c-sum"></span></h2>
+      <table><thead><tr><th>Identity</th><th class="n">Serial</th><th>Principals</th><th>Key</th><th>Issued</th><th>Valid until</th><th>State</th></tr></thead><tbody id="certs"></tbody></table>
+      <p class="note">From the signer's log on the CA host: certificates still valid, and those that ended less than 30 minutes ago. A certificate cannot be revoked here; it ends at "valid until".</p>
     </section>
     <section class="wide"><h2>Findings (last year, newest first)</h2>
       <table><thead><tr><th>When</th><th>Finding</th></tr></thead><tbody id="rows"></tbody></table>
@@ -97,8 +106,28 @@ function show(d) {
   }
   if (!n) { var e = document.createElement("tr"), c = document.createElement("td"); c.colSpan = 2; c.className = "none"; c.textContent = "None."; e.append(c); rows.append(e); }
 }
+function left(s) {
+  var m = Math.round(Math.abs(s) / 60), t = m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
+  return t;
+}
+function td(text, cls) { var c = document.createElement("td"); c.textContent = text == null ? "" : String(text); if (cls) c.className = cls; return c; }
+function showCerts(d) {
+  var list = (d.ca_watch && d.ca_watch.certs) || [], now = Date.now() / 1000, tb = $("certs"), valid = 0, users = {};
+  tb.replaceChildren();
+  list.forEach(function (c) {
+    var rest = c.valid_to - now, st;
+    if (rest > 0) { valid++; users[c.identity.split("@")[0]] = 1; st = td(rest < 3600 ? "ends in " + left(rest) : "valid, " + left(rest) + " left", rest < 3600 ? "c-soon nw" : "c-ok nw"); }
+    else st = td("ended " + left(rest) + " ago", "c-dim nw");
+    var tr = document.createElement("tr");
+    var idc = td(c.identity.split(" ")[0], "nw"); idc.title = c.identity;
+    tr.append(idc, td(c.serial, "n"), td(c.principals.join(", "), "pr"), td(c.key), td(fmt(c.t), "nw"), td(fmt(c.valid_to), "nw"), st);
+    tb.append(tr);
+  });
+  if (!list.length) { var e = document.createElement("tr"), x = td(d.ca_watch && d.ca_watch.certs ? "None." : "Not known (the CA host could not be asked).", "none"); x.colSpan = 7; e.append(x); tb.append(e); }
+  $("c-sum").textContent = valid + " valid · " + Object.keys(users).length + " account(s)";
+}
 function load() {
-  fetch("status.json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(show).catch(function () {
+  fetch("status.json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) { show(d); showCerts(d); }).catch(function () {
     state("warn", "No data", "status.json could not be read");
   });
 }

@@ -35,6 +35,7 @@ ca_backend = { host = "vtpm", unit = "sca-ca-agent" }
 # shown (last year, at most 50) in "Certificate broker" and on ca-watch.html. ssh = alias of the CA host for root.
 [ca_watch]
 ssh = "vtpm"
+# unit = "sca-ca-watch"; signer_tag = "sca-ca-sign" (journal tag of the signer: list of valid certificates)
 
 [sca_manage]
 command = "/usr/local/sbin/sca-manage"   # remove to hide the panel
@@ -50,6 +51,7 @@ exclude_hosts = ["vtpm"]                  # hosts whose logins are only service 
 # name = expected hostname (a mismatch is shown as an error); units = extra units to watch.
 [[remote]]
 ssh = "vtpm"
+# unit = "sca-ca-watch"; signer_tag = "sca-ca-sign" (journal tag of the signer: list of valid certificates)
 name = "sca-vtpm"
 role = "vTPM agents + user CA"
 units = ["sca-agent@1", "sca-agent@2", "sca-agent@3", "sca-ca-agent"]
