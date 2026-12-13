@@ -1,0 +1,25 @@
+# sca-activity-collect configuration. Copy to /etc/sca-activity/activity.toml and adjust.
+# Documentation addresses (192.0.2.x) and example names: replace them with yours.
+
+title = "SCA key server"                  # shown on activity.html
+host = "sca-key"                          # name of the key server in the log (default: its hostname)
+log = "/var/log/sca/events.jsonl"         # JSON Lines, append-only; rotate it with logrotate
+state = "/var/lib/sca-activity/cursors.json"
+web_dir = "/var/www/sca-status"           # activity.html must be in the same directory
+backfill_days = 7                         # first run: read this much journal history
+levels = [1, 2, 3]                        # sca-mux@N units whose sign log is read (needs --log-signs)
+# Address the jump hosts see for every relayed login (the key server's address towards them).
+# Root logins from it are the key server's own automation and are not logged one by one.
+relay_address = "192.0.2.3"
+
+# Jump hosts, read over SSH as root (BatchMode; pin their host keys in root's known_hosts first).
+# level = the HAProxy frontend whose name ends in this number relays to the host.
+[[remote]]
+ssh = "jump-l1"
+name = "jump-l1"
+level = 1
+
+[[remote]]
+ssh = "jump-l2"
+name = "jump-l2"
+level = 2

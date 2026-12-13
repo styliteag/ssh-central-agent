@@ -14,8 +14,9 @@ RuntimeDirectoryPreserve=yes
 ExecStartPre=-/bin/rm -f %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
 ExecStart=yubikey-agent -l %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock -cardserial ${YUBIKEY_SERIAL} -name=${YUBIKEY_NAME}
 ExecStartPost=sleep 2
-ExecStartPost=chgrp @SCA_LEVEL_GROUP_PREFIX@@LEVEL@ %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
-ExecStartPost=chmod 770 %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
+# Only the level's agent mux may use the YubiKey: every key use passes the mux and its sign log.
+ExecStartPost=chown @SCA_MUX_USER_PREFIX@@LEVEL@:root %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
+ExecStartPost=chmod 600 %t/yubikey-agent/yubikey-agent-level@LEVEL@.sock
 ExecReload=/bin/kill -HUP $MAINPID
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX

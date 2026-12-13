@@ -65,7 +65,8 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
     <section id="users" class="wide"><h2><span>Users</span><span id="us-s"></span></h2>
       <table><thead><tr><th>User</th><th>Online now</th><th>Online since</th><th>Last login</th><th>Where</th><th>Auth</th><th class="n">Logins</th></tr></thead><tbody id="us"></tbody></table>
       <h3>Recent logins</h3>
-      <table><thead><tr><th>Time</th><th>User</th><th>Host</th><th>From</th><th>Auth</th></tr></thead><tbody id="ul"></tbody></table></section>
+      <table><thead><tr><th>Time</th><th>User</th><th>Host</th><th>From</th><th>Auth</th></tr></thead><tbody id="ul"></tbody></table>
+      <p id="ac-link" hidden><a href="activity.html">Activity log: every key use, logins with client address, connections that ended during authentication</a></p></section>
     <section id="levels" class="wide"><h2><span>SSH agents per level</span><span id="lv-s"></span></h2>
       <table><thead><tr><th>Level</th><th class="n">YubiKey</th><th class="n">vTPM</th><th class="n">Mux (offered)</th><th>State</th></tr></thead><tbody id="lv"></tbody></table></section>
     <section id="local"><h2><span>Key server</span><span id="lo-s"></span></h2><dl class="kv" id="lo-kv"></dl><div class="units" id="lo-u"></div></section>
@@ -218,6 +219,8 @@ async function load() {
   }
 }
 load(); setInterval(load, 30000);
+// optional activity log (sca-activity-collect): show the link when its data exists
+fetch("activity-7d.json", { method: "HEAD", cache: "no-store" }).then((r) => { $("ac-link").hidden = !r.ok; }).catch(() => {});
 </script>
 </body>
 </html>

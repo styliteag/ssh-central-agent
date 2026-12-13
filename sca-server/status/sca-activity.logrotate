@@ -1,0 +1,12 @@
+# SCA activity log (JSON Lines). sca-activity-collect opens the file on every run.
+/var/log/sca/events.jsonl {
+	daily
+	rotate 90
+	compress
+	delaycompress
+	missingok
+	notifempty
+	create 0640 root root
+	dateext
+	dateyesterday
+}
