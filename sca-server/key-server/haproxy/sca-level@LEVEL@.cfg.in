@@ -18,6 +18,12 @@ frontend sca-jump-level@LEVEL@
     mode tcp
     option tcplog
     timeout client 3d
+    # Per client address: at most 100 new connections per minute. The jump hosts see only the
+    # key server address, so they must exempt it from sshd's per-source penalties
+    # (PerSourcePenaltyExemptList, set by sca-manage); the limit per client belongs here.
+    stick-table type ipv6 size 100k expire 10m store conn_rate(60s)
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_rate gt 100 }
     default_backend sca-jump-level@LEVEL@
 
 backend sca-jump-level@LEVEL@

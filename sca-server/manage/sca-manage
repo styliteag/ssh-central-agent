@@ -578,7 +578,11 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
             # (set by the signer to "<user>@…") to name the target account.
             + "AuthorizedPrincipalsCommand /usr/local/libexec/sca-principals %u %i\n"
             + "AuthorizedPrincipalsCommandUser nobody\n"
-            + "X11Forwarding no\nPermitTunnel no\nMaxAuthTries 6\n")
+            + "X11Forwarding no\nPermitTunnel no\nMaxAuthTries 6\n"
+            # All users arrive from the relay address(es). sshd's per-source penalties would
+            # otherwise lock everyone out after a few failed logins by anyone; limit per client
+            # address on the relay instead.
+            + f"PerSourcePenaltyExemptList {','.join(sources)}\n")
     nft = ("#!/usr/sbin/nft -f\n" + MANAGED_HEADER + "flush ruleset\n"
            "table inet filter {\n"
            "  chain input {\n"
