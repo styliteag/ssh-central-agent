@@ -168,7 +168,8 @@ var TABS = {
   egress: { label: "Onward", note: "Connections a user's session opened from a jump host (ProxyJump / ssh -W targets, onward ssh), from the jump hosts' kernel log; one row per target, repeats within 15 minutes counted. \"no answer\": sshd on the jump host could not connect (target off or refusing); \"pending\": too new to tell. Connections the client makes directly are not seen here.",
     render: function (d, sel) {
       fill(["When", "User", "Jump host", "To", "Result"], rows(d.egress, sel), function (g) {
-        var e = g.e, to = (e.to_name ? e.to_name + " (" + e.to + ")" : e.to) + (e.to_port ? ":" + e.to_port : "") + (e.proto && e.proto !== "TCP" ? " " + e.proto : "");
+        var e = g.e, addr = e.to.indexOf(":") >= 0 && e.to_port ? "[" + e.to + "]" : e.to;
+        var to = (e.to_name ? e.to_name + " (" + e.to + ")" : addr) + (e.to_port ? ":" + e.to_port : "") + (e.proto && e.proto !== "TCP" ? " " + e.proto : "");
         var res = g.state === "failed" ? cell("no answer", "crit") : g.state === "pending" ? cell("pending", "dim") : cell(e.proto === "TCP" ? "ok" : "", "ok");
         return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host), cell(to), res];
       });
