@@ -468,7 +468,9 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
         {"path": "/etc/ssh/sshd_config.d/10-sca-manage.conf", "content": sshd},
         {"path": "/etc/nftables.conf", "content": nft, "mode": "0755"},
         {"path": "/etc/apt/apt.conf.d/20auto-upgrades",
-         "content": 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'},
+         "content": MANAGED_HEADER.replace("#", "//") + 'APT::Periodic::Enable "1";\n'
+                    'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'
+                    'APT::Periodic::AutocleanInterval "7";\n'},
     ]
     nameservers = h.get("nameservers", s["jump_nameservers"])
     if nameservers:
@@ -490,6 +492,10 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
             {"path": "/etc/ssh", "validate": [["sshd", "-t"]], "run": [["systemctl", "reload", "ssh"]]},
             {"path": "/etc/nftables.conf", "validate": [["nft", "-c", "-f", "/etc/nftables.conf"]],
              "run": [["nft", "-f", "/etc/nftables.conf"], ["systemctl", "enable", "nftables"]]},
+            # some images mask the apt services and set APT::Periodic::Enable "0" (overridden above)
+            {"path": "/etc/apt/apt.conf.d/20auto-upgrades",
+             "run": [["systemctl", "unmask", "apt-daily.service", "apt-daily-upgrade.service"],
+                     ["systemctl", "enable", "--now", "apt-daily.timer", "apt-daily-upgrade.timer"]]},
         ],
     }
 
