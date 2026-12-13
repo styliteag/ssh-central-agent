@@ -69,15 +69,13 @@ td.pr { font-size: .88rem; }
         <dt>Last certificate</dt><dd id="f-last">—</dd>
       </dl>
     </section>
-    <section><h2>What is reported</h2>
-      <p class="note" style="margin-top:0">A certificate the CA signed that does not fit the list kept on the CA host: an unknown account, a principal the account may not get, or a key not seen before for the account (once per key).</p>
-    </section>
     <section class="wide"><h2><span>Certificates valid now</span><span class="h2sub" id="c-sum"></span></h2>
       <table><thead><tr><th>Identity</th><th class="n">Serial</th><th>Principals</th><th>Key</th><th>Issued</th><th>Valid until</th><th>State</th></tr></thead><tbody id="certs"></tbody></table>
       <p class="note">From the signer's log on the CA host: certificates still valid, and those that ended less than 30 minutes ago. A certificate cannot be revoked here; it ends at "valid until".</p>
     </section>
     <section class="wide"><h2>Findings (last year, newest first)</h2>
       <table><thead><tr><th>When</th><th>Finding</th></tr></thead><tbody id="rows"></tbody></table>
+      <p class="note">Reported: a certificate the CA signed that does not fit the list kept on the CA host: an unknown account, a principal the account may not get, or a key not seen before for the account (once per key).</p>
     </section>
   </div>
 </div>
