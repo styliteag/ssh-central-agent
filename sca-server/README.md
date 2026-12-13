@@ -471,6 +471,8 @@ keys = ["ssh-ed25519 AAAA… alice@laptop"]   # login keys for the key server
 address = "192.0.2.21"
 port = 9922
 groups = ["level-1"]                  # which groups this jump host admits (level-N or customer groups)
+listen = [9922]                       # optional: sshd ports on the host (default: settings.jump_port, 9922)
+personal_keys = false                 # optional: true also installs the users' own keys (transition to certificates)
 ```
 
 ```sh
