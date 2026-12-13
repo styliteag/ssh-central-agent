@@ -51,3 +51,8 @@ concrete way to build each machine.
 ## What each restart breaks
 
 See [operations.md](operations.md).
+
+## See also
+
+- [decisions.md](decisions.md): why it is built this way, and the rejected alternatives.
+- [checklists.md](checklists.md): new user, removal, key and card replacement, maintenance.

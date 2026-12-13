@@ -1,0 +1,54 @@
+#!/bin/bash
+# sign-check: test that every key of every level (and optionally the user CA) can sign.
+# Run as root on the key server, e.g. before and after maintenance or a VM migration.
+#
+#   sign-check [--levels "1 2 3"] [--ca-host SSH_ALIAS] [--ca-user USER]
+#
+# Per level it signs test data with each key the level's mux offers (YubiKey and vTPM) and
+# verifies the signature. With --ca-host it does the same on the vTPM backend with the CA
+# agent (run as --ca-user, default scaca; use the value of SCA_CA_USER from config.env).
+# Output is OK/FAIL with the key type and position only: no keys, comments or fingerprints
+# (yubikey-agent puts the card serial into the comment). Exit 0 if all OK, 1 otherwise.
+set -u
+LEVELS="1 2 3"; CA_HOST=""; CA_USER="scaca"
+MUX="/run/sca-mux/level-%s/agent.sock"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --levels) LEVELS=$2; shift 2 ;;
+    --ca-host) CA_HOST=$2; shift 2 ;;
+    --ca-user) CA_USER=$2; shift 2 ;;
+    -h|--help) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+echo "sign-check $(date -Is)" > "$D/data"
+rc=0
+for n in $LEVELS; do
+  sock=$(printf "$MUX" "$n")
+  if [ ! -S "$sock" ]; then echo "level $n: FAIL (no mux socket $sock)"; rc=1; continue; fi
+  SSH_AUTH_SOCK=$sock timeout 20 ssh-add -L 2>/dev/null | grep -v '^The agent has no' > "$D/keys" || true
+  total=$(wc -l < "$D/keys")
+  [ "$total" -gt 0 ] || { echo "level $n: FAIL (no keys)"; rc=1; continue; }
+  i=0
+  while read -r type blob _; do
+    i=$((i + 1)); echo "$type $blob" > "$D/k.pub"; rm -f "$D/data.sig"
+    if SSH_AUTH_SOCK=$sock timeout 30 ssh-keygen -q -Y sign -n sca-test -f "$D/k.pub" "$D/data" >/dev/null 2>&1 \
+       && ssh-keygen -Y check-novalidate -n sca-test -f "$D/k.pub" -s "$D/data.sig" < "$D/data" >/dev/null 2>&1; then
+      r=OK; else r=FAIL; rc=1; fi
+    echo "level $n key $i/$total ($type): $r"
+  done < "$D/keys"
+done
+if [ -n "$CA_HOST" ]; then
+  r=$(ssh -o BatchMode=yes -o LogLevel=ERROR "$CA_HOST" "CA_USER='$CA_USER' bash -s" <<'REMOTE'
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT; chmod 755 "$D"; echo x > "$D/data"; chmod 644 "$D/data"
+S=/run/sca-ca-agent/agent.sock
+runuser -u "$CA_USER" -- env SSH_AUTH_SOCK=$S ssh-add -L 2>/dev/null | head -1 | cut -d' ' -f1,2 > "$D/ca.pub"
+[ -s "$D/ca.pub" ] || { echo "FAIL (no CA key)"; exit; }
+if runuser -u "$CA_USER" -- env SSH_AUTH_SOCK=$S ssh-keygen -q -Y sign -n sca-test -f "$D/ca.pub" - < "$D/data" > "$D/sig" 2>/dev/null \
+   && ssh-keygen -Y check-novalidate -n sca-test -f "$D/ca.pub" -s "$D/sig" < "$D/data" >/dev/null 2>&1; then echo OK; else echo FAIL; fi
+REMOTE
+)
+  echo "CA on $CA_HOST: ${r:-FAIL (no answer)}"; case "$r" in OK) ;; *) rc=1 ;; esac
+fi
+exit $rc

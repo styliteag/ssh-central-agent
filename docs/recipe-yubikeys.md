@@ -55,6 +55,18 @@ generating the key; it cannot be changed afterwards without a new key.
     auto-use of the devices). Check with `pcsc_scan` or `ykman list` after a reboot.
   - A licence key or account data of the USB-over-IP product does not belong in a repository.
 
+### USB-over-IP client on the key server
+
+Example unit: [`sca-server/key-server/contrib/virtualhereclient.service`](../sca-server/key-server/contrib/virtualhereclient.service).
+
+- Attach the cards with the client's persistent auto-use, not with `USE` commands from cron:
+  each client restart detaches all cards for 10-20 s.
+- **Restrict the client's IPC files to root.** The VirtualHere client controls itself through
+  files in `/tmp` that are world-writable by default. Every SCA user has a shell on the key
+  server, so any of them could detach the YubiKeys or attach them to another machine. The
+  example unit fixes this in `ExecStartPost`; check after every client upgrade that a normal
+  user cannot run `vhclientx86_64 -t LIST`.
+
 ## Keep the hub boring
 
 The hub is a single point of failure for the YubiKey half of every level, and often in a

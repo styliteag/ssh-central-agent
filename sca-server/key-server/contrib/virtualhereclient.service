@@ -1,0 +1,29 @@
+# Example: VirtualHere USB client on the key server, attaching the YubiKeys from a network hub.
+# Install as /etc/systemd/system/virtualhereclient.service; adjust the binary name and path.
+#
+# - Attach the cards with the client's persistent auto-use (in its config file, here
+#   /root/.vhui: hub address and "auto use" entries, set once via the client's -t commands).
+#   Do not re-issue USE commands from cron: every client restart detaches all cards and
+#   interrupts every level's YubiKey key for 10-20 s.
+# - SECURITY: the client controls itself through IPC files in /tmp that are world-writable by
+#   default. Every SCA user has a shell on the key server, so any of them could detach the
+#   YubiKeys or attach them elsewhere. ExecStartPost restricts them to root. The file names
+#   depend on the client version: re-check after every client upgrade
+#   (ls -l /tmp/vhclient*; as a normal user, `vhclientx86_64 -t LIST` must fail).
+# - The config file may hold licence data: keep it out of any repository.
+
+[Unit]
+Description=VirtualHere USB client (attaches the YubiKeys from the USB hub)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=forking
+Environment=HOME=/root
+ExecStart=/usr/sbin/vhclientx86_64 -n -c /root/.vhui -l OSEventLog
+Restart=always
+RestartSec=5
+ExecStartPost=-/bin/sh -c 'for i in $(seq 15); do [ -S /tmp/vhclient_ipc/socket ] && [ -p /tmp/vhclient ] && break; sleep 1; done; chmod 600 /tmp/vhclient /tmp/vhclient_response /tmp/vhclient_ipc/socket; chmod 700 /tmp/vhclient_ipc'
+
+[Install]
+WantedBy=multi-user.target

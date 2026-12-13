@@ -29,8 +29,23 @@ or keys missing in `ssh-add -l`; `sca` reconnects in its `--wait` loop.
 3. USB hub only in a window with physical access.
 4. Key server last, announced: it interrupts everyone.
 
-Check after each step: `sca-manage check`, and per level
-`SSH_AUTH_SOCK=/run/sca-mux/level-N/agent.sock ssh-add -l` on the key server.
+Check after each step: `sca-manage check`, and on the key server
+`sca-server/key-server/contrib/sign-check --ca-host <backend>` (signs with every key of every
+level and with the CA; prints OK/FAIL only).
+
+## Known problems
+
+- **Enabling unattended upgrades starts them at once.** The apt timers catch up on missed runs,
+  so the first upgrade (and the service restarts it brings, for example `pcscd`, which drops the
+  YubiKey keys for a moment) begins right after you enable them. Enable them in a maintenance
+  window, and check `systemctl list-timers apt-daily*`.
+- **A second USB-over-IP client takes the cards away.** Only one client can use a device on the
+  hub. A test machine (for example a new key server during a move) that attaches the cards takes
+  them from the production key server. Use the hub from one key server at a time.
+- **USB-over-IP client restart = all YubiKey keys gone for 10-20 s.** Do not restart it from cron;
+  rely on its own auto-use and reconnect (see `sca-server/key-server/contrib/virtualhereclient.service`).
+- **Golden images:** cloud-init can regenerate SSH host keys or rewrite the network on reboot, and
+  some images disable apt's periodic jobs. See [recipe-key-server.md](recipe-key-server.md).
 
 ## Certificates
 

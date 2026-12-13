@@ -80,6 +80,7 @@ Rules that keep the levels apart:
 | `key-server/ca/` | certificate broker, `sca-cert` command, `principals.conf` |
 | `manage/sca-manage` | users, keys, groups and jump hosts from one desired-state file |
 | `key-server/haproxy/sca-level@LEVEL@.cfg.in` | relay: key server port 990N → level-N jump host (HAProxy) |
+| `key-server/contrib/` | examples: `virtualhereclient.service` (USB-over-IP client), `sign-check` (sign test per level and CA) |
 | `status/` | optional status page: collector, static page, units (see `status/README.md`) |
 | `vtpm-backend/ca/`, `sshd_config.d/61-sca-ca.conf.in`, `sca-fwd/authorized_keys-ca.in` | user CA: signer, CA agent, tunnel login |
 
@@ -518,6 +519,10 @@ sca-manage apply [--host NAME] [--yes]
    target's `MaxAuthTries`. Keep only a few keys per level.
 7. **Do not print yubikey-agent unit lines or key comments in shared logs:** they can contain
    card serials.
+8. **USB-over-IP client IPC files are world-writable by default** (VirtualHere: `/tmp/vhclient*`).
+   Every SCA user has a shell on the key server and could detach the YubiKeys or attach them
+   elsewhere. Restrict them to root after each client start, as
+   `key-server/contrib/virtualhereclient.service` does; re-check after client upgrades.
 
 ## Post-quantum keys
 
