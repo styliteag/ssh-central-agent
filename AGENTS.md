@@ -90,6 +90,10 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 # that started the agent stops it again on exit)
 ./sca --keep <hostname>
 
+# Log every sign request the multiplexer answers: which key from which agent
+# (takes effect when the multiplexer starts; no short form, -v is --version)
+./sca --wait --verbose
+
 # Multiplexer is Python only (sshagentmux.py)
 ```
 

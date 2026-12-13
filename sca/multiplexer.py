@@ -22,7 +22,8 @@ def _run_detached_mux(
     watch_pid: int,
     primary_sock: str,
     alternate_sock: str,
-    log_level: int
+    log_level: int,
+    log_signs: bool = False
 ) -> None:
     """
     Entry point of the multiplexer child process.
@@ -37,7 +38,8 @@ def _run_detached_mux(
         except OSError:
             pass
 
-    agentmux.run_agentmux(ready_pipeout, watch_pid, primary_sock, alternate_sock, log_level)
+    agentmux.run_agentmux(ready_pipeout, watch_pid, primary_sock, alternate_sock, log_level,
+                          log_signs=log_signs)
 
 
 @contextlib.contextmanager
@@ -126,6 +128,8 @@ def setup_python_multiplexer(
 
     # Configure sshagentmux logging in child process
     log_level = logging.DEBUG if os.environ.get("DEBUG") == "1" else logging.INFO
+    # --verbose: log every sign request (which key, from which agent)
+    log_signs = os.environ.get("VERBOSE") == "1"
 
     # Start the handler in a child process and wait for the socket path
     ready_pipein, ready_pipeout = multiprocessing.Pipe()
@@ -135,11 +139,12 @@ def setup_python_multiplexer(
 
     mux_process = multiprocessing.Process(
         target=_run_detached_mux,
-        args=(ready_pipeout, watch_pid, expanded_primary, expanded_alternate, log_level),
+        args=(ready_pipeout, watch_pid, expanded_primary, expanded_alternate, log_level, log_signs),
         daemon=True
     )
     # In -e mode the calling shell is not the place for the multiplexer log
-    quiet = os.environ.get("SHELL_MODE") == "1" and os.environ.get("DEBUG") != "1"
+    quiet = (os.environ.get("SHELL_MODE") == "1" and os.environ.get("DEBUG") != "1"
+             and not log_signs)
     # The child inherits "ignore SIGINT": a Ctrl-C in the terminal while it
     # still starts up (before it leaves our session) would otherwise end it
     # with a KeyboardInterrupt traceback.

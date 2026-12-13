@@ -112,12 +112,13 @@ def setup_logging(name, level=logging.DEBUG):
 
 
 def run_agentmux(ready_pipeout, parent_pid, upstream_socket,
-                 alternative_socket, log_level=None):
+                 alternative_socket, log_level=None, log_signs: bool = False):
     """Initialize logging in child process, then start the mux."""
     if log_level is None:
         log_level = logging.INFO
     setup_logging("sshagentmux", log_level)
-    start_agent_mux(ready_pipeout, parent_pid, upstream_socket, alternative_socket)
+    start_agent_mux(ready_pipeout, parent_pid, upstream_socket, alternative_socket,
+                    log_signs=log_signs)
 
 
 # SSH agent protocol reply codes used by the multiplexer
@@ -985,7 +986,7 @@ def _install_exit_signals() -> None:
 
 
 def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
-                    alternative_socket):
+                    alternative_socket, log_signs: bool = False):
     # generate unique socket path
     if sys.platform == "win32":
         # On Windows, use a named pipe or TCP socket
@@ -1017,7 +1018,8 @@ def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
         LOG.error("The multiplexer server requires Unix sockets or a Windows named pipe server implementation")
         raise NotImplementedError("Windows server support requires additional implementation")
 
-    server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket)
+    server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket,
+                              log_signs=log_signs)
 
     # Let parent know the socket is ready
     ready_pipeout.send(sock_path)

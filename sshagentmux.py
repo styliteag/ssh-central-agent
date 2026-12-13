@@ -987,7 +987,7 @@ def _install_exit_signals() -> None:
 
 
 def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
-                    alternative_socket):
+                    alternative_socket, log_signs: bool = False):
     # generate unique socket path
     if sys.platform == "win32":
         # On Windows, use a named pipe or TCP socket
@@ -1019,7 +1019,8 @@ def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
         LOG.error("The multiplexer server requires Unix sockets or a Windows named pipe server implementation")
         raise NotImplementedError("Windows server support requires additional implementation")
 
-    server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket)
+    server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket,
+                              log_signs=log_signs)
 
     # Let parent know the socket is ready
     ready_pipeout.send(sock_path)
@@ -1390,9 +1391,11 @@ def main():
             daemonize(target=start_agent_mux,
                       # stderr=os.path.expanduser('~/.sshagentmux.log'),
                       # pidfile="/tmp/sshagentmux.pid",
+                      # --log-signs: the sign log goes to our stderr
+                      stderr='/dev/stderr' if args.log_signs else '/dev/null',
                       envname=args.envname,
                       args=(ready_pipeout, parent_pid, upstream_socket,
-                            args.socket)
+                            args.socket, args.log_signs)
                       )
             # Wait for server to setup listening socket
             sock_path = ready_pipein.recv()

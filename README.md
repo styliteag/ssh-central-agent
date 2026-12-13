@@ -315,6 +315,7 @@ sca --wait --retry      # Same, but a failed setup or restart waits and tries ag
 sca --kill              # Kill all agents and connections, remove socket files
 sca --keep user@host    # Leave the agent running after ssh or the subshell exits
 sca -d                  # Enable debug mode (verbose output)
+sca --wait --verbose    # Log every sign request: which key from which agent
 sca -r                  # Reverse the order of agents when multiplexing
 sca -l 2                # Set security level (0-3, default: auto-detect)
 sca -v, --version       # Show version information and exit

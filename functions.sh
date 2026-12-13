@@ -859,16 +859,22 @@ setup_python_multiplexer() {
         level_arg="--level $MY_LEVEL"
     fi
 
+    # --verbose: the multiplexer logs every sign request to stderr
+    local log_signs_arg=""
+    if [ "$VERBOSE" == "1" ]; then
+        log_signs_arg="--log-signs"
+    fi
+
     if [ "$REVERSE" == "1" ] && [ -S "$ORG_SSH_AUTH_SOCK" ]; then
         log_info "Reversing the order of the agents"
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
         # Local agent first (primary), remote agent as --socket
         # shellcheck disable=SC1054,SC1009,SC1056,SC1072,SC1073
-        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_)"
+        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg)"
     else
         # Set SSH_AUTH_SOCK to remote agent (primary)
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
-        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_)"
+        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg)"
     fi
     log_info "Python multiplexer started (PID: $OMUX_SSH_AGENT_PID)"
 }
@@ -1825,6 +1831,10 @@ parse_arguments() {
       RETRY=1
       shift
       ;;
+    --verbose)
+      VERBOSE=1
+      shift
+      ;;
     --kill)
       log_info "Killing all agents and remote connections..."
       kill_all_sca_processes
@@ -1914,7 +1924,7 @@ parse_arguments() {
       # Non-option argument - treat as SSH arguments (alias: "sca host" = "sca --ssh host")
       # ssh has no long options: "sca host --key=local" would fail with "unknown option -- -"
       case "${2:-}" in
-        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--retry|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
+        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--retry|--verbose|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
           log_error "Option $2 must come before the host (everything after the host is passed to ssh)"
           exit 1
           ;;
@@ -2015,6 +2025,7 @@ ${B}Options:${R}
   ${C}--kill${R}                Kill all agents and remote connections
   ${C}--keep${R}                Keep the agent running after ssh or the subshell exits
   ${C}--retry${R}               On a failed setup wait and try again (5s, doubling to 60s)
+  ${C}--verbose${R}             Log every sign request: which key from which agent
   ${C}--${R}                    End of options; remaining args passed to ssh
 
 ${B}Examples:${R}

@@ -22,7 +22,7 @@ from .process import kill_all_sca_processes
 SHORT_FLAGS = "hvdrwes"
 LONG_FLAGS = {
     "--help", "--version", "--debug", "--reverse", "--wait", "--env",
-    "--shell", "--list", "--kill", "--keep", "--retry"
+    "--shell", "--list", "--kill", "--keep", "--retry", "--verbose"
 }
 LONG_VALUE_OPTIONS = {"--level", "--key", "--find", "--add"}
 
@@ -339,6 +339,7 @@ def _print_help() -> None:
         f"  {C}--kill{R}                Kill all agents and remote connections",
         f"  {C}--keep{R}                Keep the agent running after ssh or the subshell exits",
         f"  {C}--retry{R}               On a failed setup wait and try again (5s, doubling to 60s)",
+        f"  {C}--verbose{R}             Log every sign request: which key from which agent",
         f"  {C}--{R}                    End of options; remaining args passed to ssh",
         "",
         f"{B}Examples:{R}",
@@ -393,6 +394,7 @@ def cli_main() -> Optional[None]:
     parser.add_argument("--kill", dest="kill_flag", action="store_true", help="Kill all agents and remote connections")
     parser.add_argument("--keep", action="store_true", help="Keep the agent running after ssh or the subshell exits")
     parser.add_argument("--retry", action="store_true", help="On a failed setup wait and try again (5s, doubling to 60s)")
+    parser.add_argument("--verbose", action="store_true", help="Log every sign request: which key from which agent")
 
     # sca options come first; the rest of the command line is for SSH
     sca_argv, ssh_args = split_argv(sys.argv[1:])
@@ -462,6 +464,8 @@ def cli_main() -> Optional[None]:
         os.environ["KEEP"] = "1"
     if args.retry:
         os.environ["RETRY"] = "1"
+    if args.verbose:
+        os.environ["VERBOSE"] = "1"
     if args.shell_mode:
         os.environ["SHELL_MODE"] = "1"
     if args.level is not None:
