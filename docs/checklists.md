@@ -33,7 +33,7 @@ See [recipe-jump-hosts.md](recipe-jump-hosts.md): VM, root key with `from=`, pin
 1. `tpm2_ptool addkey` a new key with a new label in the level's store; restart `sca-agent@N`.
 2. The level's mux now lists the new key too: roll its public key out to the targets.
 3. Test a login with the new key, then remove the old key from the targets and from the store.
-4. `sign-check` (contrib) for the level.
+4. `sca-sign-check --levels N` for the level (installed from `contrib/`, see operations.md).
 
 ## Replace a YubiKey (lost, broken or rotated)
 
@@ -48,5 +48,5 @@ See [recipe-jump-hosts.md](recipe-jump-hosts.md): VM, root key with `from=`, pin
 
 ## Before and after maintenance
 
-`systemctl --failed` on every host, `sca-manage check`, `sign-check --ca-host <backend>` on the
-key server. Compare the results before and after.
+`systemctl --failed` on every host, `sca-manage check`, `sca-sign-check --ca-host <backend>` on
+the key server. Compare the results before and after.

@@ -30,8 +30,9 @@ or keys missing in `ssh-add -l`; `sca` reconnects in its `--wait` loop.
 4. Key server last, announced: it interrupts everyone.
 
 Check after each step: `sca-manage check`, and on the key server
-`sca-server/key-server/contrib/sign-check --ca-host <backend>` (signs with every key of every
-level and with the CA; prints OK/FAIL only).
+`sca-sign-check --ca-host <backend>` (signs with every key of every level and with the CA;
+prints OK/FAIL only). Install it once:
+`install -m 0755 sca-server/key-server/contrib/sign-check /usr/local/sbin/sca-sign-check`.
 
 ## Known problems
 
