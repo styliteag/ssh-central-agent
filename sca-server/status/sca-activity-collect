@@ -87,6 +87,9 @@ EGRESS_RE = re.compile(r"^sca-egress: .*? SRC=(\S+) DST=(\S+) .*?PROTO=(\S+)(?: 
 FWD_FAIL_RE = re.compile(r"^(?:error: )?connect_to (\S+) port (\d+): failed\.$")
 SYN_RETRY_S = 180  # the kernel resends an unanswered SYN for ~2 min; the log rule sees every resend
 FWD_TIMEOUT_S = 150  # no failure from sshd after this: the onward connection counts as made
+# certificate broker: "issued: user=U pid=N key=FP principals=a,b" (the key fingerprint is not kept)
+ISSUED_RE = re.compile(r"^issued: user=([a-z0-9_-]{1,32}) .*?principals=(\S*)")
+LINK_S = 3  # an agent session / certificate / onward connection this soon after a login belongs to it
 RAGENT_RE = re.compile(r"^ragent-(\d+) ([a-z0-9_-]{1,32}):\d+:([^:]*):(\d+):(\S*?):.*:start$")
 
 
@@ -238,6 +241,13 @@ def parse_local(t, unit, comm, msg):
                     e["target"] = clean(tg.group(3), HOSTNAME_RE, 100)
             e["purpose"] = text(purpose)
         return e
+    if unit == "sca-ca-broker.service":
+        m = ISSUED_RE.match(msg)
+        if not m:
+            return None
+        e = base(t, LOCAL_HOST, "cert_issued")
+        e.update({"user": m.group(1), "principals": [clean(x, NAME_RE) for x in m.group(2).split(",") if x][:50]})
+        return e
     if unit == "haproxy.service":
         r = RELAY_RE.match(msg)
         if not r:
@@ -283,7 +293,7 @@ def collect():
         for port in [p for p, t in ports.items() if t < time.time() - 7 * 86400]:
             del ports[port]
 
-    units = [a for n in LEVELS for a in ("-u", f"sca-mux@{n}")] + ["-u", "haproxy"]
+    units = [a for n in LEVELS for a in ("-u", f"sca-mux@{n}")] + ["-u", "haproxy", "-u", "sca-ca-broker"]
     ent, state["local"] = journal(units, state.get("local"))
     status[LOCAL_HOST] = ent is not None
     for t, unit, comm, msg in ent or []:
@@ -441,7 +451,51 @@ def prepare(ev):
                     break
             continue
         out.append(e)
+    link_purpose(out)
     return out
+
+
+def link_purpose(ev):
+    """What a login was for. Key server: agent session, certificate, short check or shell.
+    Jump host: the onward connection that followed (ProxyJump / ssh -W), else shell; "unknown" before
+    the jump host logged onward connections. Each follow-up event goes to the latest login before it."""
+    logins = {}
+    for e in ev:
+        if e["type"] == "login":
+            logins.setdefault((e["host"], e.get("user")), []).append(e)
+    first_egress = {}
+    for e in ev:
+        if e["type"] == "egress":
+            first_egress.setdefault(e["host"], e["t"])
+        follow = e["type"] in ("agent_session", "cert_issued") or (e["type"] == "egress" and e.get("proto") == "TCP")
+        if not follow:
+            continue
+        for lg in reversed(logins.get((e["host"], e.get("user")), ())):
+            if lg["t"] > e["t"]:
+                continue
+            if e["t"] - lg["t"] >= LINK_S:
+                break
+            if "purpose" in lg:
+                continue
+            if e["type"] == "agent_session":
+                lg["purpose"] = "agent"
+                if e.get("level") is not None:
+                    lg["purpose_level"] = e["level"]
+            elif e["type"] == "cert_issued":
+                lg["purpose"] = "certificate"
+            else:
+                lg["purpose"] = "jump"
+                lg["via"] = {k: e[k] for k in ("to", "to_port", "to_name", "failed", "t") if k in e}
+            break
+    for e in ev:
+        if e["type"] != "login" or "purpose" in e:
+            continue
+        if e["host"] != LOCAL_HOST and e["t"] < first_egress.get(e["host"], float("inf")):
+            e["purpose"] = "unknown"
+        elif e.get("duration_s") is not None and e["duration_s"] < 5:
+            e["purpose"] = "check"
+        else:
+            e["purpose"] = "shell"
 
 
 def short_ip(a):
@@ -449,6 +503,13 @@ def short_ip(a):
         return ipaddress.ip_address(a).compressed
     except ValueError:
         return a
+
+
+def via_key(e, now):
+    v = e.get("via")
+    if not v:
+        return None
+    return [v.get("to"), v.get("to_port"), "failed" if v.get("failed") else "pending" if now - v["t"] < FWD_TIMEOUT_S else "ok"]
 
 
 def egress_state(e, now):
@@ -480,7 +541,7 @@ def build(ev, now, length, step, status, counters, name):
         return per_user.setdefault(u, {"signs": 0, "signs_failed": 0, "logins": 0, "failed": 0, "last_sign": None,
                                        "last_login": None, "sources": {}})
 
-    series, per_user, failed_src = {}, {}, {}
+    series, per_user, failed_src, purposes = {}, {}, {}, {}
     for e in ev:
         u = e.get("user") or "?"
         if e["type"] == "sign":
@@ -495,6 +556,7 @@ def build(ev, now, length, step, status, counters, name):
             bucket("login", u)
             pu = user_entry(u)
             pu["logins"] += 1
+            purposes[e.get("purpose", "shell")] = purposes.get(e.get("purpose", "shell"), 0) + 1
             pu["last_login"] = e["t"]
         elif e["type"] == "egress":
             pu = user_entry(u)
@@ -534,6 +596,8 @@ def build(ev, now, length, step, status, counters, name):
             g = {"e": e, "n": 1, "first": e["t"], "last": e["t"], "open": bool(e.get("open"))}
             if kind == "egress":
                 g["state"] = egress_state(e, now)
+            if kind == "login" and e.get("via"):
+                g["via_state"] = via_key(e, now)[2]
             cur[kk] = g
             out.append(g)
         return out
@@ -547,7 +611,8 @@ def build(ev, now, length, step, status, counters, name):
         "signs": grouped("sign", lambda e: (e.get("user"), e.get("level"), e.get("source"), e.get("ok"),
                                             e.get("purpose"), e.get("target") or e.get("target_key"))),
         "logins": grouped("login", lambda e: (e.get("user"), e["host"], e.get("client") or e.get("from"),
-                                              e.get("auth"), e.get("cert_serial"))),
+                                              e.get("auth"), e.get("cert_serial"), e.get("purpose"),
+                                              e.get("purpose_level"), json.dumps(via_key(e, now)))),
         "egress": grouped("egress", lambda e: (e.get("user"), e["host"], e.get("to"), e.get("to_port"), e.get("proto"),
                                                egress_state(e, now))),
         "agent_sessions": grouped("agent_session", lambda e: (e.get("user"), e.get("level"), e.get("client_host"),
@@ -556,7 +621,8 @@ def build(ev, now, length, step, status, counters, name):
         "counts": {**{k: sum(1 for e in ev if e["type"] == k)
                       for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error")},
                    "egress": sum(1 for e in ev if e["type"] == "egress" and not e.get("failed")),
-                   "egress_failed": sum(1 for e in ev if e["type"] == "egress" and e.get("failed"))},
+                   "egress_failed": sum(1 for e in ev if e["type"] == "egress" and e.get("failed")),
+                   "login_purpose": purposes},
     }
 
 

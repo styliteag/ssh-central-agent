@@ -69,6 +69,7 @@ tr:last-child td { border-bottom: none; }
 td.t { white-space: nowrap; font-variant-numeric: tabular-nums; width: 1%; padding-right: 18px; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 td.none { color: var(--dim); }
+td.nw { white-space: nowrap; }
 .ok { color: var(--okc); } .warn { color: var(--warnc); } .crit { color: var(--critc); } .dim { color: var(--dim); }
 .x { display: inline-block; font-size: .78rem; color: var(--dim); background: var(--head); border-radius: 8px; padding: 0 7px; margin-left: 6px; }
 p.note { color: var(--dim); font-size: .85rem; margin: 10px 0 0; }
@@ -130,6 +131,20 @@ function label(t) {
 }
 function addSeries(into, add) { if (!add) return into; if (!into) return add.slice(); for (var i = 0; i < add.length; i++) into[i] += add[i]; return into; }
 
+var SOURCE = { yubikey: "YubiKey", vtpm: "vTPM" };
+function keyName(t) { return { "ssh-rsa": "RSA", "ssh-ed25519": "Ed25519", "ecdsa-sha2-nistp256": "ECDSA P-256", "ecdsa-sha2-nistp384": "ECDSA P-384" }[t] || t; }
+function purpose(e, g) {
+  var p = e.purpose || "shell";
+  if (p === "agent") return cell("agent" + (e.purpose_level != null ? " L" + e.purpose_level : ""), "dim");
+  if (p === "certificate" || p === "check") return cell(p, "dim");
+  if (p === "unknown") return cell("?", "dim");
+  if (p !== "jump" || !e.via) return cell(p);
+  var v = e.via, a = v.to.indexOf(":") >= 0 ? "[" + v.to + "]" : v.to;
+  var c = cell("jump → " + (v.to_name || a) + (v.to_port ? ":" + v.to_port : ""), g.via_state === "failed" ? "crit" : "");
+  if (g.via_state === "failed") c.textContent += " (no answer)";
+  return c;
+}
+
 /* rows come grouped from the collector: {e: newest event, n, first, last, open}, newest first */
 function rows(list, sel) { return (list || []).filter(function (g) { return !sel || g.e.user === sel; }); }
 function when(g) { return g.n > 1 ? fmt(g.first).slice(0, -3) + " – " + hm(g.last) : fmt(g.last); }
@@ -151,17 +166,18 @@ var TABS = {
     render: function (d, sel) {
       fill(["When", "User", "Key", "Result", "For", "Target host"], rows(d.signs, sel), function (g) {
         var e = g.e;
-        return [cell(when(g), "t"), withCount(cell(e.user), g), cell("L" + e.level + " " + e.source + " · " + e.keytype),
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell("L" + e.level + " " + (SOURCE[e.source] || e.source) + " · " + keyName(e.keytype)),
                 cell(e.ok ? "ok" : "FAILED", e.ok ? "ok" : "crit"), cell(e.purpose || ""),
                 e.target ? cell(e.target) : e.target_key ? cell(e.target_key, "dim") : cell("")];
       });
     } },
-  logins: { label: "Logins", note: "Logins on the key server and the jump hosts. The same user, host and client again within 15 minutes is one row. Jump hosts see every login from the relay; the client address comes from the HAProxy log.",
+  logins: { label: "Logins", note: "Logins on the key server and the jump hosts; the same user, host, client and purpose again within 15 minutes is one row. Purpose on the key server: \"agent\" = the sca client opened an agent session (ragent), \"certificate\" = it fetched a certificate, \"check\" = a session shorter than 5 s, \"shell\" = anything else. On a jump host: \"jump → target\" = the onward connection that followed (ProxyJump / ssh -W), \"shell\" = none followed; \"?\" = before the jump host logged onward connections. The login to the target itself is signed by the agent: see Key use. Auth: the key the client logged in with (its own key, or a certificate for it).",
     render: function (d, sel) {
-      fill(["When", "User", "Host", "From", "Auth", "Session"], rows(d.logins, sel), function (g) {
+      fill(["When", "User", "Host", "Purpose", "From", "Auth", "Session"], rows(d.logins, sel), function (g) {
         var e = g.e, from = e.client ? e.client + " (via relay)" : e.from;
-        var auth = e.auth === "certificate" ? "certificate " + (e.cert_id || "") + (e.cert_serial != null ? " #" + e.cert_serial : "") : (e.auth || e.method) + (e.keytype ? " · " + e.keytype : "");
-        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host), cell(from), cell(auth),
+        var kt = e.keytype ? " · " + e.keytype : "";
+        var auth = e.auth === "certificate" ? "certificate " + (e.cert_id || "") + (e.cert_serial != null ? " #" + e.cert_serial : "") + kt : (e.auth === "key" ? "client key" : (e.auth || e.method)) + kt;
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host, "nw"), purpose(e, g), cell(from), cell(auth),
                 g.open ? cell("open", "ok") : cell(g.n > 1 ? "" : dur(e.duration_s), "dim")];
       });
     } },
@@ -229,6 +245,10 @@ function render() {
     var v = document.createElement("div"); v.className = "v"; v.textContent = c[x[0]];
     var l = document.createElement("div"); l.className = "l"; l.textContent = x[1];
     if (x[0] === "egress" && c.egress_failed) l.textContent += " · " + c.egress_failed + " without answer";
+    if (x[0] === "logins" && !sel && d.counts.login_purpose) {
+      var lp = d.counts.login_purpose;
+      l.textContent += " · " + ["jump", "agent", "certificate", "shell", "check", "unknown"].filter(function (k) { return lp[k]; }).map(function (k) { return lp[k] + " " + k; }).join(", ");
+    }
     b.append(v, l); b.addEventListener("click", function () { TAB = x[0]; saveTab(); render(); }); k.append(b);
   });
 
