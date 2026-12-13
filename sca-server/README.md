@@ -367,6 +367,8 @@ removed_users = ["olduser"]
 
 [settings]
 jump_sources = ["192.0.2.3"]          # key server address: the only source allowed on jump hosts
+jump_nameservers = ["192.0.2.53", "9.9.9.9", "2620:fe::fe"]   # optional: /etc/resolv.conf (max 3)
+jump_search = ["example.internal"]
 
 [groups.customer-a]
 description = ""
@@ -394,7 +396,8 @@ sca-manage apply [--host NAME] [--yes]
 - **Key server:** users, Unix groups and members, `authorized_keys` (exclusive), `principals.conf`.
 - **Jump hosts** (over ssh as root; the script runs there with `python3 -`): accounts for the
   members of the host's groups, the user CA, `AuthorizedPrincipalsCommand` bound to the
-  certificate key ID, sshd drop-in, nftables (SSH only from `jump_sources`), unattended-upgrades.
+  certificate key ID, sshd drop-in, nftables (SSH only from `jump_sources`), unattended-upgrades,
+  and `/etc/resolv.conf` if `jump_nameservers` is set.
   Users log in with their `sca` certificate; no personal keys on jump hosts.
 - Every changed file is backed up to `/root/backup/sca-manage/<time>/` on the node; removed
   users' homes are archived there.

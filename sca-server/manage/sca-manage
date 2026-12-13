@@ -51,6 +51,8 @@ SETTINGS_DEFAULTS = {
     "shell": "/bin/bash",
     "jump_port": 9922,
     "jump_sources": ["127.0.0.1"],  # addresses allowed to reach the jump hosts (key server)
+    "jump_nameservers": [],  # /etc/resolv.conf on jump hosts (glibc uses at most 3); empty: not managed
+    "jump_search": [],
 }
 
 
@@ -468,6 +470,15 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
         {"path": "/etc/apt/apt.conf.d/20auto-upgrades",
          "content": 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n'},
     ]
+    nameservers = h.get("nameservers", s["jump_nameservers"])
+    if nameservers:
+        if len(nameservers) > 3:
+            raise Error(f"host {name}: at most 3 nameservers (glibc ignores the rest)")
+        search = h.get("search", s["jump_search"])
+        files.append({"path": "/etc/resolv.conf", "content": MANAGED_HEADER
+                      + (f"search {' '.join(search)}\n" if search else "")
+                      + "".join(f"nameserver {n}\n" for n in nameservers)
+                      + "options timeout:2 attempts:2\n"})
     return {
         "shell": s["shell"],
         "packages": ["nftables", "unattended-upgrades"],
