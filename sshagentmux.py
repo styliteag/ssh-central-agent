@@ -119,6 +119,11 @@ AGENT_SUCCESS = 6
 AGENT_EXTENSION_FAILURE = 28
 # Same limit as OpenSSH (AGENT_MAX_LEN); a longer message is a protocol error
 AGENT_MAX_MSG_LEN = 256 * 1024
+# Most keys one agent may list (the ssh client stops at 2048 as well)
+AGENT_MAX_IDENTITIES = 2048
+# Extension requests that are passed on to the agents; any other gets SSH_AGENT_FAILURE.
+# session-bind is what ssh sends before it asks for a signature; query lists extensions.
+ALLOWED_EXTENSIONS = frozenset({"session-bind@openssh.com", "query"})
 
 # Control items for the upstream request queue
 _RESET = object()
@@ -473,7 +478,7 @@ class BaseAgentRequestHandler(socketserver.BaseRequestHandler):
                     comment_str = key_comment.decode('utf-8', errors='ignore')
                 else:
                     comment_str = str(key_comment)
-                key_info["comment"] = comment_str
+                key_info["comment"] = _printable(comment_str)
             except Exception:
                 key_info["comment"] = ""
         
@@ -531,20 +536,14 @@ class BaseAgentRequestHandler(socketserver.BaseRequestHandler):
 
         id_count = struct.unpack_from('> I', response, offset)[0]
         offset += struct.calcsize('> I')
+        if id_count > AGENT_MAX_IDENTITIES:
+            raise ValueError("agent lists {} keys".format(id_count))
 
+        # _ssh_string raises ValueError when a length points behind the message
         for i in range(id_count):
-            key_blob_len = struct.unpack_from('> I', response, offset)[0]
-            offset += struct.calcsize('> I')
-            key_blob = response[offset:offset + key_blob_len]
-            offset += key_blob_len
-
-            key_comment_len = struct.unpack_from('> I', response,
-                                                 offset)[0]
-            offset += struct.calcsize('> I')
-            key_comment = response[offset:offset + key_comment_len]
-            offset += key_comment_len
-
-            yield(key_blob, key_comment)
+            key_blob, offset = _ssh_string(response, offset)
+            key_comment, offset = _ssh_string(response, offset)
+            yield (key_blob, key_comment)
 
     def _build_identities_answer(self, identities):
         """
@@ -859,17 +858,15 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
 
     def _handle_sign(self, request: bytearray) -> bytearray:
         # Format: byte(type) + string(key_blob) + string(data) + uint32(flags)
-        offset = 5  # Skip message length and type
-        key_blob_len = struct.unpack_from('> I', request, offset)[0]
-        offset += 4
-        key_blob = request[offset:offset + key_blob_len]
-        offset += key_blob_len
-        data_len = struct.unpack_from('> I', request, offset)[0]
-        data = bytes(request[offset + 4:offset + 4 + data_len])
-        offset += 4 + data_len
-        flags = 0
-        if offset + 4 <= len(request):
-            flags = struct.unpack_from('> I', request, offset)[0]
+        # Every length is checked against the message (_ssh_string raises ValueError, which
+        # _dispatch answers with SSH_AGENT_FAILURE): the agent must get the request this
+        # mux has routed and logged, not one that parses differently there.
+        key_blob, offset = _ssh_string(request, 5)  # Skip message length and type
+        data, offset = _ssh_string(request, offset)
+        if offset + 4 != len(request):
+            raise ValueError("sign request: {} bytes after the data, 4 (flags) expected".format(
+                len(request) - offset))
+        flags = struct.unpack_from('> I', request, offset)[0]
 
         hex_blob = bytes(key_blob).hex()
         agent = self._identity_map.get(hex_blob)
@@ -900,7 +897,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
             key_desc += " {}-bit".format(key_info['key_size'])
         user_info = ""
         if key_info.get("comment"):
-            user_info = " ({})".format(key_info["comment"])
+            user_info = " ({})".format(_printable(key_info["comment"]))
         flag_names = []
         if flags & 0x02:
             flag_names.append("RSA_SHA2_256")
@@ -951,7 +948,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
                                   max(0.0, deadline - time.monotonic()))
             try:
                 identities_list = list(self._parse_identities(response))
-            except struct.error as e:
+            except (struct.error, ValueError) as e:
                 LOG.warning("Agent %s sent a malformed key list: %s", agent.label, e)
                 identities_list = []
 
@@ -982,7 +979,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
             if key_id in self.server.logged_keys:
                 return
             self.server.logged_keys.add(key_id)
-        user_info = " ({})".format(key_info["comment"]) if key_info.get("comment") else ""
+        user_info = " ({})".format(_printable(key_info["comment"])) if key_info.get("comment") else ""
         LOG.info("Found %s key in %s agent%s",
                  key_info.get('key_type', 'unknown'), agent.label, user_info)
 
@@ -1003,7 +1000,12 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
         """
         Send an extension request (e.g. session-bind@openssh.com) to all
         agents; return the first reply that is not a failure.
+        Only the extensions in ALLOWED_EXTENSIONS are passed on.
         """
+        name = _printable(_ssh_string(request, 5)[0], 80)
+        if name not in ALLOWED_EXTENSIONS:
+            LOG.debug("Extension %s refused (not in the allowed list)", name)
+            return self.SSH_AGENT_FAILURE
         pending = [(agent, agent.submit(request)) for agent in self.server.agents()]
         deadline = time.monotonic() + self.server.list_timeout
         first = None
