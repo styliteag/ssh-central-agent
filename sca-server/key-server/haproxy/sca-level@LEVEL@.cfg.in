@@ -17,6 +17,10 @@ frontend sca-jump-level@LEVEL@
     bind :990@LEVEL@
     mode tcp
     option tcplog
+    # Log at connect, with the backend source port (bsrc): it matches the jump host's sshd log
+    # ("from <key server> port N") to the real client address.
+    option logasap
+    log-format "%ci:%cp [%t] %ft %b/%s %Tw/%Tc/%Tt %B %ts %ac/%fc/%bc/%sc/%rc %sq/%bq bsrc=%bi:%bp"
     timeout client 3d
     # Per client address: at most 100 new connections per minute. The jump hosts see only the
     # key server address, so they must exempt it from sshd's per-source penalties
