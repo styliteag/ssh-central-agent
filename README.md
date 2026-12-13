@@ -259,6 +259,7 @@ started agent running, so later `sca` calls reuse it without asking for the key 
 | `-w`, `--wait` | Run in the background, monitor the connection, restart it if needed |
 | `--retry` | With `--wait`: a failed setup or restart waits and tries again |
 | `--keep` | Leave the agent running after ssh or the subshell exits |
+| `--status` | Show the connection state: `ready`, `remote-only`, `stale` or `down`, level, keys, certificate. Changes nothing; exit status 0 if usable. `--status --json` prints all details for scripts |
 | `--kill` | Kill all agents and connections, remove the socket files |
 | `--list` | List all configured hosts |
 | `--find HOSTNAME` | Show the entry of a host |
@@ -375,6 +376,12 @@ fi
 ```
 
 ## Troubleshooting
+
+**Check the connection state** (changes nothing, connects nowhere):
+```bash
+sca --status          # one line: state, level, keys, certificate; and what the next run does
+sca --status --json   # every socket with its state (missing, dead, empty, ready)
+```
 
 **Check agent status:**
 ```bash

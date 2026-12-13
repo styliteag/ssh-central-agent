@@ -85,6 +85,11 @@ This is the primary tool for interaction. It runs ssh (or a subshell with `-s`) 
 # 60s) and tries again; only the setup is retried, never ssh's exit code
 ./sca --wait --retry
 
+# Show the connection state without changing anything (exit 0 if usable);
+# --json adds every socket, the local agent and the certificate
+./sca --status
+./sca --status --json
+
 # Kill all agents and remote connections
 ./sca --kill
 
@@ -141,6 +146,41 @@ the private key of the certified key (from the agent or the file). Server side:
 2.  Follow the `addhost` pattern: `Host <name> <name>_* sca-<name> sca-<name>_*`, `Tag sca-host`, `Tag File-<file>` (format and suffixes: `README.md`, "Host Entries").
 3.  No regeneration needed: `hosts/*` is included live by `~/.ssh/config`.
 
+## State machines
+
+`sca` keeps no state object. Every run reads the state again from socket files, the process
+table and two files, and acts on what it finds. The names below are defined in `sca/state.py`
+and printed by `sca --status --json` (`sca/status.py`, bash twin `sca_status()`); use these
+words in code, messages and docs.
+
+| Machine | States | Read from | Named in |
+|---|---|---|---|
+| Agent chain | `ready` (mux socket answers), `remote-only` (remote agent answers and a forwarder runs), `stale` (socket files or a forwarder left over, nothing answers), `down` | both sockets, `pgrep -f " ragent "` | `state.ChainState`, rule in `state.classify()` |
+| One agent socket | `unset`, `missing`, `dead`, `empty` (agent alive, no keys: `ssh-add -l` exits 1), `ready` | `ssh-add -l` exit status | `state.AgentState`, `state.probe_agent()` |
+| Run mode | `env` (`-e`), `ssh` (a host), `subshell` (`-s` or nothing), `wait` (`-w`); if several are set, the first in this order wins | `SHELL_MODE`, `SSH_MODE`, `SUBSHELL_MODE`, `WAIT` | `state.RunMode`, `state.run_mode()` |
+| Certificate | `disabled`, `missing`, `unreadable`, `expired`, `renewal-due` (older than 6 h), `valid` | `SCA_CERT_FILE`, file age, `ssh-keygen -L` | `status._certificate()` |
+
+What a run does with the chain state (`connection.check_existing_connections()`): `ready` and
+`remote-only` reuse the connection (`remote-only` also removes a dead mux socket and rebuilds
+the multiplexer if there is a local agent); `stale` and `down` stop what is left and set up a
+new connection.
+
+Still implicit, spread over flags, globals and exceptions; read the code before changing them:
+
+- **Setup, retry, restart** (`__main__.main()`): `_setup_done`, `sca_exiting`, `_RestartRequested`
+  and `SystemExit` decide between retry, restart and exit. Without `--retry` a restart in wait
+  mode calls `main()` again from inside the loop.
+- **Ownership** (`_started_ssh_pid`, `_started_mux_pid`, `temp_agent_pid`, `KEEP`): a run stops
+  only what it started. Three functions do it, each for another phase: `cleanup_handler`
+  (signal), `_stop_started_agent` (after ssh or the subshell), `_stop_failed_attempt` (`--retry`).
+- **Local key source** (`connection.validate_local_agent()`): local agent with keys, or a
+  temporary agent from the identity file (no agent, or an empty one), or an error.
+- **`--key` socket choice** (`__main__._select_socket_for_key()`), with fallbacks per mode.
+- **Jump level** (`config.py`): `.sca-jump-level`, its age against `config_single`, and the
+  `-sca-magic-jump` markers. `use_existing_connection()` reads the level from it.
+- **Multiplexer upstream** (`UpstreamSocketThread.available`): `None` not used yet, `True` up,
+  `False` down; `SIGUSR1` logs it in server mode.
+
 ## Environment Variables
 Key environment variables used throughout the system:
 -   `SCA_SUBSHELL`: Indicates running in sca subshell (e.g., `SCA-KEY`).
@@ -161,6 +201,7 @@ Key environment variables used throughout the system:
 
 ### Debugging
 -   **Verbose Output**: Use `./sca --debug` or `./sca -d` to see script execution flow.
+-   **Connection State**: `./sca --status --json` names the state of the chain, of each socket and of the certificate (read-only).
 -   **Agent Status**: Check `ssh-add -l` inside the subshell to see available keys.
 -   **Socket Check**: Monitor socket files in `~/.ssh/scadev-*`.
 -   **Multiplexer Logs**: the multiplexer logs to stderr. Check for "SSH_AGENT_ERROR" or signing failures; `--verbose` logs every sign request.

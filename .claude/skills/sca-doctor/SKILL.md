@@ -26,6 +26,9 @@ running.
 ## Phase 1 — Gather state (read-only, run all)
 
 ```bash
+# From the repo root. Names the state of the chain (ready, remote-only, stale, down), of each
+# socket (missing, dead, empty, ready) and of the certificate; meanings: AGENTS.md, "State machines"
+python3 -m sca --status --json
 env | grep -E 'SSH_AUTH_SOCK|SCA_|MUX_|LOCAL_SSH|ORG_SSH' | sort
 ls -la ~/.ssh/scadev-* 2>/dev/null
 readlink ~/.ssh/scadev-mux.sock 2>/dev/null          # mux sock is usually a symlink

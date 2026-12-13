@@ -31,6 +31,8 @@ from .logging_utils import (
     color_value, color_reset
 )
 from .platform_utils import expand_path
+from .state import RunMode, run_mode
+from .state import is_own_socket as _is_own_socket, local_agent_socket as _local_agent_socket
 
 
 # Constants
@@ -60,26 +62,6 @@ _setup_done = False
 
 class _RestartRequested(Exception):
     """The --wait loop lost the agent and --retry is on: start over in main()."""
-
-
-def _is_own_socket(sock: str, sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> bool:
-    """Check if a socket path is one of SCA's own sockets (remote agent or mux)."""
-    own = {str(expand_path(sca_ssh_auth_sock)), str(expand_path(mux_ssh_auth_sock))}
-    return str(expand_path(sock)) in own
-
-
-def _local_agent_socket(sca_ssh_auth_sock: str, mux_ssh_auth_sock: str) -> str:
-    """Return the socket of the user's own agent ("" if there is none).
-
-    Inside a SCA subshell SSH_AUTH_SOCK points at the mux; the shell
-    integration keeps the original agent in LOCAL_SSH_AUTH_SOCK.
-    """
-    sock = os.environ.get("ORG_SSH_AUTH_SOCK", os.environ.get("SSH_AUTH_SOCK", ""))
-    if sock and _is_own_socket(sock, sca_ssh_auth_sock, mux_ssh_auth_sock):
-        local = os.environ.get("LOCAL_SSH_AUTH_SOCK", "")
-        if local and not _is_own_socket(local, sca_ssh_auth_sock, mux_ssh_auth_sock):
-            return local
-    return sock
 
 
 def _start_subshell(
@@ -472,13 +454,10 @@ def execute_command_or_shell(
     """Execute command or start shell based on mode."""
     global temp_agent_pid, temp_agent_sock
 
-    shell_mode = os.environ.get("SHELL_MODE") == "1"
-    ssh_mode = os.environ.get("SSH_MODE") == "1"
-    subshell_mode = os.environ.get("SUBSHELL_MODE") == "1"
-    wait_mode = os.environ.get("WAIT") == "1"
+    mode = run_mode()
     key = os.environ.get("KEY", "mux")
 
-    if shell_mode:
+    if mode is RunMode.ENV:
         # Shell Mode: Output environment variables in ssh-agent format
         env_sock = ssh_auth_sock
         if os.environ.get("KEY"):
@@ -499,7 +478,7 @@ def execute_command_or_shell(
             os._exit(0)
         sys.exit(0)
 
-    elif ssh_mode:
+    elif mode is RunMode.SSH:
         # SSH Mode: Direct SSH connection
         expanded_mux_sock = str(expand_path(mux_ssh_auth_sock))
         expanded_ssh_auth_sock = str(expand_path(ssh_auth_sock))
@@ -552,11 +531,7 @@ def execute_command_or_shell(
         ssh_cmd = _build_ssh_command(playbook_dir, ssh_config_file, expanded_socket, ssh_args)
         _execute_ssh_connection(ssh_cmd, expanded_socket, temp_agent_pid, temp_agent_sock)
 
-    elif subshell_mode:
-        # Subshell Mode: Open a subshell with the MUX agent environment set
-        _start_subshell(mux_ssh_auth_sock, ssh_auth_sock, org_ssh_auth_sock)
-
-    elif wait_mode:
+    elif mode is RunMode.WAIT:
         # Wait Mode: Monitor connection and restart if needed
         log_info(f"WAIT in a Loop and check every {CHECK_SECONDS} if the Connection is dead")
 
@@ -614,7 +589,7 @@ def execute_command_or_shell(
             _sleep_unless_exiting(CHECK_SECONDS)
 
     else:
-        # Default: Start Interactive Subshell
+        # Subshell Mode (-s, or no mode given): a subshell with the agent environment set
         _start_subshell(mux_ssh_auth_sock, ssh_auth_sock, org_ssh_auth_sock)
 
 

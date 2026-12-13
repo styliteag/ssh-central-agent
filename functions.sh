@@ -473,6 +473,22 @@ verify_remote_agent_working() {
     [ -S "$socket" ] && check_agent_socket "$socket" && check_ssh_agent_running
 }
 
+# Name the state of one agent socket: unset, missing, dead, empty or ready.
+# An empty agent is alive: ssh-add -l exits with 1 for "no identities" and
+# with 2 when it cannot reach an agent.
+agent_state() {
+    local socket="${1/#\~/$HOME}"
+    [ -z "$socket" ] && echo unset && return
+    [ ! -e "$socket" ] && echo missing && return
+    [ ! -S "$socket" ] && echo dead && return
+    SSH_AUTH_SOCK="$socket" ssh-add -l >/dev/null 2>&1
+    case $? in
+        0) echo ready ;;
+        1) echo empty ;;
+        *) echo dead ;;
+    esac
+}
+
 # Display harmless error note for ssh-agent-mux
 show_harmless_error_note() {
     log_note "You can safely ignore these harmless errors:"
@@ -768,10 +784,11 @@ json_string() {
     printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
 }
 
-# status_socket <path>: sets ST_PRESENT, ST_ANSWERS (true/false) and ST_KEYS
+# status_socket <path>: sets ST_STATE (see agent_state), ST_PRESENT, ST_ANSWERS (true/false) and ST_KEYS
 status_socket() {
     local out
     ST_PRESENT=false; ST_ANSWERS=false; ST_KEYS=0
+    ST_STATE=$(agent_state "$1")
     if [ -e "$1" ] || [ -L "$1" ]; then
         ST_PRESENT=true
         if out=$(SSH_AUTH_SOCK="$1" ssh-add -l 2>/dev/null); then
@@ -784,12 +801,23 @@ status_socket() {
 sca_status() {
     local as_json=$1 sca_sock mux_sock forwarder=false leftovers=false state usable meaning next_run
     local mux_present mux_answers mux_keys mux_target=null remote_present remote_answers remote_keys
+    local mux_state remote_state local_sock local_path=null local_state local_keys
     local level=null keys=0 f cert_state=disabled cert_file=null cert_to=null cert_left=0 cert_principals="" to end p parts cert_text=""
     sca_sock="${SCA_SSH_AUTH_SOCK:-~/.ssh/scadev-agent.sock}"; sca_sock="${sca_sock/#\~/$HOME}"
     mux_sock="${MUX_SSH_AUTH_SOCK:-~/.ssh/scadev-mux.sock}"; mux_sock="${mux_sock/#\~/$HOME}"
 
-    status_socket "$sca_sock"; remote_present=$ST_PRESENT; remote_answers=$ST_ANSWERS; remote_keys=$ST_KEYS
-    status_socket "$mux_sock"; mux_present=$ST_PRESENT; mux_answers=$ST_ANSWERS; mux_keys=$ST_KEYS
+    status_socket "$sca_sock"; remote_present=$ST_PRESENT; remote_answers=$ST_ANSWERS; remote_keys=$ST_KEYS; remote_state=$ST_STATE
+    status_socket "$mux_sock"; mux_present=$ST_PRESENT; mux_answers=$ST_ANSWERS; mux_keys=$ST_KEYS; mux_state=$ST_STATE
+    # The user's own agent. Inside a SCA subshell SSH_AUTH_SOCK is the mux; the
+    # shell integration keeps the original agent in LOCAL_SSH_AUTH_SOCK
+    local_sock="${ORG_SSH_AUTH_SOCK:-${SSH_AUTH_SOCK:-}}"; local_sock="${local_sock/#\~/$HOME}"
+    if [ "$local_sock" == "$sca_sock" ] || [ "$local_sock" == "$mux_sock" ]; then
+        if [ -n "${LOCAL_SSH_AUTH_SOCK:-}" ] && [ "$LOCAL_SSH_AUTH_SOCK" != "$sca_sock" ] && [ "$LOCAL_SSH_AUTH_SOCK" != "$mux_sock" ]; then
+            local_sock="${LOCAL_SSH_AUTH_SOCK/#\~/$HOME}"
+        fi
+    fi
+    status_socket "$local_sock"; local_state=$ST_STATE; local_keys=$ST_KEYS
+    [ -n "$local_sock" ] && local_path=$(json_string "$local_sock")
     if [ -L "$mux_sock" ]; then
         mux_target=$(json_string "$(cd "$(dirname "$mux_sock")" 2>/dev/null && realpath "$(basename "$mux_sock")" 2>/dev/null || readlink "$mux_sock")")
     fi
@@ -856,6 +884,7 @@ EOF_PRINCIPALS
   "keys": $keys,
   "mux_socket": {
     "path": $(json_string "$mux_sock"),
+    "state": "$mux_state",
     "present": $mux_present,
     "answers": $mux_answers,
     "keys": $mux_keys,
@@ -863,9 +892,15 @@ EOF_PRINCIPALS
   },
   "remote_socket": {
     "path": $(json_string "$sca_sock"),
+    "state": "$remote_state",
     "present": $remote_present,
     "answers": $remote_answers,
     "keys": $remote_keys
+  },
+  "local_agent": {
+    "path": $local_path,
+    "state": "$local_state",
+    "keys": $local_keys
   },
   "forwarder_running": $forwarder,
   "certificate": {
@@ -1446,7 +1481,11 @@ validate_local_agent() {
   USE_IDENTITY_FILE=false
   IDENTITY_FILE=""
 
-  check_agent_socket "$SSH_AUTH_SOCK" && LOCAL_SOCK=true
+  # An agent without keys is still an agent: it gets its own message below,
+  # not "No local SSH agent found"
+  local agent
+  agent=$(agent_state "$SSH_AUTH_SOCK")
+  case "$agent" in ready|empty) LOCAL_SOCK=true ;; esac
 
   if [ "$LOCAL_SOCK" == "false" ]; then
     # No agent found, check for identity files
@@ -1471,7 +1510,9 @@ validate_local_agent() {
     fi
   else
     # Agent exists, check if it has keys loaded
-    LOCAL_KEYS_NUM=$(ssh-add -l 2>/dev/null | wc -l)
+    # Only a listing counts: an empty agent prints "The agent has no identities."
+    LOCAL_KEYS_NUM=0
+    [ "$agent" == "ready" ] && LOCAL_KEYS_NUM=$(ssh-add -l 2>/dev/null | wc -l)
     if [ -z "$LOCAL_KEYS_NUM" ] || [ "$LOCAL_KEYS_NUM" == "0" ]; then
       log_warn "Your local agent has no keys loaded"
       log_info "Checking for identity files as fallback..."

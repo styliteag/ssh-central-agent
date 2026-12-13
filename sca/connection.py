@@ -13,11 +13,9 @@ from typing import Dict, Optional, Any
 from .agent import (
     find_identity_file, setup_temp_agent, build_ssh_cmd, get_key_fingerprint, check_key_in_agent, get_agent_key_count
 )
-from .socket_utils import verify_socket_working, check_agent_socket
-from .process import (
-    verify_remote_agent_working,
-    kill_all_sca_processes, process_exists
-)
+from .socket_utils import verify_socket_working
+from .process import kill_all_sca_processes, process_exists
+from .state import AgentState, ChainState, probe_agent, probe_chain
 from .logging_utils import log_info, log_error, log_success, log_warn, log_debug
 from .platform_utils import get_home_dir, expand_path
 
@@ -360,28 +358,21 @@ def check_existing_connections(
     Returns:
         Dictionary with keys: 'sca_sock', 'mux_sock', 'working'
     """
-    from .socket_utils import verify_socket_working
-
-    sca_sock = False
-    mux_sock = False
     working = True
 
     # Expand paths before checking
     expanded_sca_sock = str(expand_path(sca_ssh_auth_sock))
     expanded_mux_sock = str(expand_path(mux_ssh_auth_sock))
 
-    # Check mux socket first - if it's working, we can use it directly
-    # The socket being functional is proof enough that the agent is working
-    if verify_socket_working(expanded_mux_sock):
-        mux_sock = True
+    # Mux socket first: if it works, that is proof enough. The remote socket
+    # alone also needs its forwarder process (see state.probe_chain)
+    chain = probe_chain(sca_ssh_auth_sock, expanded_mux_sock)
+    mux_sock = chain is ChainState.READY
+    sca_sock = chain is ChainState.REMOTE_ONLY
+    if mux_sock:
         log_info("Found working mux socket, will reuse existing connection")
-
-    # Check remote socket if mux is not available
-    # For remote socket, we also verify the SSH process is running
-    if not mux_sock:
-        if verify_remote_agent_working(sca_ssh_auth_sock):
-            sca_sock = True
-            log_info("Found working remote agent socket, will reuse existing connection")
+    elif sca_sock:
+        log_info("Found working remote agent socket, will reuse existing connection")
 
     # Only kill processes if NEITHER socket is working
     if not sca_sock and not mux_sock:
@@ -450,8 +441,9 @@ def validate_local_agent(
     temp_agent_sock = None
     temp_agent_pid = None
 
-    # Check if local SSH agent is working
-    if ssh_auth_sock and check_agent_socket(ssh_auth_sock):
+    # Check if local SSH agent is working. An agent without keys is still an
+    # agent: it gets its own message below, not "No local SSH agent found"
+    if probe_agent(ssh_auth_sock) in (AgentState.READY, AgentState.EMPTY):
         local_sock = True
 
     if not local_sock:

@@ -29,6 +29,34 @@ def _socket_identity(socket_path: str) -> Optional[Tuple[str, int, int, int]]:
     return (socket_path, st.st_dev, st.st_ino, st.st_ctime_ns)
 
 
+def ssh_add_list(socket_path: str) -> Tuple[Optional[int], str]:
+    """
+    Run "ssh-add -l" against an agent socket, uncached.
+
+    Args:
+        socket_path: Expanded path to the socket
+
+    Returns:
+        (exit status, output). ssh-add exits with 0 for a key listing, 1 for
+        an agent without keys and 2 when it cannot reach an agent; the status
+        is None when ssh-add did not run or did not finish.
+    """
+    env = os.environ.copy()
+    env["SSH_AUTH_SOCK"] = socket_path
+    try:
+        result = subprocess.run(
+            ["ssh-add", "-l"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None, ""
+    return result.returncode, result.stdout
+
+
 def list_agent_keys(socket_path: str) -> Optional[str]:
     """
     Return the "ssh-add -l" output of an agent socket.
@@ -49,25 +77,13 @@ def list_agent_keys(socket_path: str) -> Optional[str]:
         if cached and time.monotonic() - cached[0] < PROBE_CACHE_SECONDS:
             return cached[1]
 
-    env = os.environ.copy()
-    env["SSH_AUTH_SOCK"] = socket_path
-    try:
-        result = subprocess.run(
-            ["ssh-add", "-l"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return None
-    if result.returncode != 0:
+    returncode, output = ssh_add_list(socket_path)
+    if returncode != 0:
         return None
 
     if identity:
-        _probe_cache[identity] = (time.monotonic(), result.stdout)
-    return result.stdout
+        _probe_cache[identity] = (time.monotonic(), output)
+    return output
 
 
 def check_agent_socket(socket_path: str) -> bool:

@@ -20,6 +20,7 @@ from .config import read_patched_level
 from .platform_utils import expand_path
 from .process import check_ssh_agent_running
 from .socket_utils import list_agent_keys
+from .state import classify, local_agent_socket, probe_agent
 
 # state: (usable, meaning, what the next sca run does)
 STATES: dict[str, tuple[bool, str, str]] = {
@@ -34,23 +35,18 @@ STATES: dict[str, tuple[bool, str, str]] = {
 }
 
 
-def classify(mux_answers: bool, remote_answers: bool, forwarder_running: bool, leftovers: bool) -> str:
-    """
-    Name the connection state. Mirrors connection.check_existing_connections():
-    a working multiplexer socket is enough; the key server agent socket alone
-    counts only while its forwarder runs.
-    """
-    if mux_answers:
-        return "ready"
-    if remote_answers and forwarder_running:
-        return "remote-only"
-    return "stale" if leftovers else "down"
-
-
 def _socket(path: Path) -> dict[str, Any]:
     present = path.is_symlink() or path.exists()
     keys = list_agent_keys(str(path)) if present else None
-    return {"path": str(path), "present": present, "answers": keys is not None,
+    return {"path": str(path), "state": probe_agent(str(path)).value, "present": present,
+            "answers": keys is not None, "keys": len(keys.splitlines()) if keys else 0}
+
+
+def _local_agent(sca_sock: Path, mux_sock: Path) -> dict[str, Any]:
+    """The user's own agent: path (None if no socket is set), state and number of keys."""
+    sock = local_agent_socket(str(sca_sock), str(mux_sock))
+    keys = list_agent_keys(sock) if sock else None
+    return {"path": str(expand_path(sock)) if sock else None, "state": probe_agent(sock).value,
             "keys": len(keys.splitlines()) if keys else 0}
 
 
@@ -87,7 +83,7 @@ def probe(sca_sock: Path, mux_sock: Path, playbook_dir: str) -> dict[str, Any]:
     mux["target"] = os.path.realpath(mux_sock) if mux_sock.is_symlink() else None
     forwarder = check_ssh_agent_running()
     state = classify(mux["answers"], remote["answers"], forwarder,
-                     leftovers=remote["present"] or mux["present"] or forwarder)
+                     leftovers=remote["present"] or mux["present"] or forwarder).value
     usable, meaning, next_run = STATES[state]
     return {
         "state": state,
@@ -98,6 +94,7 @@ def probe(sca_sock: Path, mux_sock: Path, playbook_dir: str) -> dict[str, Any]:
         "keys": mux["keys"] if mux["answers"] else remote["keys"] if usable else 0,
         "mux_socket": mux,
         "remote_socket": remote,
+        "local_agent": _local_agent(sca_sock, mux_sock),
         "forwarder_running": forwarder,
         "certificate": _certificate(),
     }
