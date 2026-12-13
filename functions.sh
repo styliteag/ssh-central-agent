@@ -749,6 +749,142 @@ show_certificate() {
     } >&2
 }
 
+# sca --status [--json]: the connection state, named and read-only.
+# Twin of sca/status.py (same states, same JSON); see there for the meaning of the states.
+# Nothing here connects to the key server, kills a process or removes a file.
+json_string() {
+    printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+}
+
+# status_socket <path>: sets ST_PRESENT, ST_ANSWERS (true/false) and ST_KEYS
+status_socket() {
+    local out
+    ST_PRESENT=false; ST_ANSWERS=false; ST_KEYS=0
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        ST_PRESENT=true
+        if out=$(SSH_AUTH_SOCK="$1" ssh-add -l 2>/dev/null); then
+            ST_ANSWERS=true
+            ST_KEYS=$(printf '%s\n' "$out" | grep -c .)
+        fi
+    fi
+}
+
+sca_status() {
+    local as_json=$1 sca_sock mux_sock forwarder=false leftovers=false state usable meaning next_run
+    local mux_present mux_answers mux_keys mux_target=null remote_present remote_answers remote_keys
+    local level=null keys=0 f cert_state=disabled cert_file=null cert_to=null cert_left=0 cert_principals="" to end p parts cert_text=""
+    sca_sock="${SCA_SSH_AUTH_SOCK:-~/.ssh/scadev-agent.sock}"; sca_sock="${sca_sock/#\~/$HOME}"
+    mux_sock="${MUX_SSH_AUTH_SOCK:-~/.ssh/scadev-mux.sock}"; mux_sock="${mux_sock/#\~/$HOME}"
+
+    status_socket "$sca_sock"; remote_present=$ST_PRESENT; remote_answers=$ST_ANSWERS; remote_keys=$ST_KEYS
+    status_socket "$mux_sock"; mux_present=$ST_PRESENT; mux_answers=$ST_ANSWERS; mux_keys=$ST_KEYS
+    if [ -L "$mux_sock" ]; then
+        mux_target=$(json_string "$(cd "$(dirname "$mux_sock")" 2>/dev/null && realpath "$(basename "$mux_sock")" 2>/dev/null || readlink "$mux_sock")")
+    fi
+    check_ssh_agent_running && forwarder=true
+    if $remote_present || $mux_present || $forwarder; then leftovers=true; fi
+
+    # The same decision as check_existing_connections()
+    if $mux_answers; then
+        state=ready; usable=true; keys=$mux_keys
+        meaning="the agent socket answers"
+        next_run="reuses the connection"
+    elif $remote_answers && $forwarder; then
+        state=remote-only; usable=true; keys=$remote_keys
+        meaning="the key server agent answers, the multiplexer socket does not"
+        next_run="reuses the connection and rebuilds the multiplexer if there is a local agent"
+    elif $leftovers; then
+        state=stale; usable=false
+        meaning="no agent answers, but sockets or a forwarder are left over"
+        next_run="stops the leftovers and starts a new connection"
+    else
+        state=down; usable=false
+        meaning="no connection"
+        next_run="starts a new connection"
+    fi
+    if $usable; then
+        level=$(sed -n 's/^LEVEL=\([0-9][0-9]*\)$/\1/p' "${PLAYBOOK_DIR:-.}/.sca-jump-level" 2>/dev/null | head -1)
+        level=${level:-null}
+    fi
+
+    # Certificate: disabled, missing, unreadable, expired, renewal-due or valid
+    if f=$(cert_file_path); then
+        cert_file=$(json_string "$f"); cert_state=missing
+        if [ -f "$f" ]; then
+            cert_state=unreadable
+            to=$(ssh-keygen -L -f "$f" 2>/dev/null | sed -n 's/^[[:space:]]*Valid:.* to \([0-9T:-]*\)[[:space:]]*$/\1/p' | head -1)
+            if [ -n "$to" ]; then
+                cert_to=$(json_string "$to")
+                end=$(date -j -f "%Y-%m-%dT%H:%M:%S" "$to" +%s 2>/dev/null || date -d "$to" +%s 2>/dev/null || echo 0)
+                cert_left=$((end - $(date +%s)))
+                while IFS= read -r p; do
+                    [ -n "$p" ] && cert_principals="${cert_principals:+$cert_principals, }$(json_string "$p")"
+                done <<EOF_PRINCIPALS
+$(ssh-keygen -L -f "$f" 2>/dev/null | awk '/^[[:space:]]*Principals:/ { p = 1; next } p && /:/ { p = 0 } p && NF { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }')
+EOF_PRINCIPALS
+                if [ "$cert_left" -le 0 ]; then
+                    cert_state=expired; cert_left=0
+                elif cert_needs_renewal; then
+                    cert_state=renewal-due
+                else
+                    cert_state=valid
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$as_json" = 1 ]; then
+        cat <<EOF_STATUS
+{
+  "state": "$state",
+  "usable": $usable,
+  "meaning": "$meaning",
+  "next_run": "$next_run",
+  "level": $level,
+  "keys": $keys,
+  "mux_socket": {
+    "path": $(json_string "$mux_sock"),
+    "present": $mux_present,
+    "answers": $mux_answers,
+    "keys": $mux_keys,
+    "target": $mux_target
+  },
+  "remote_socket": {
+    "path": $(json_string "$sca_sock"),
+    "present": $remote_present,
+    "answers": $remote_answers,
+    "keys": $remote_keys
+  },
+  "forwarder_running": $forwarder,
+  "certificate": {
+    "state": "$cert_state",
+    "file": $cert_file,
+    "valid_to": $cert_to,
+    "seconds_left": $cert_left,
+    "principals": [$cert_principals]
+  }
+}
+EOF_STATUS
+    else
+        parts=$meaning
+        if $usable; then
+            [ "$level" != null ] && parts="$parts, level $level"
+            if [ "$keys" = 1 ]; then parts="$parts, 1 key"; else parts="$parts, $keys keys"; fi
+        fi
+        case "$cert_state" in
+            disabled) ;;
+            valid|renewal-due)
+                cert_text="certificate valid for $((cert_left / 3600))h $(printf %02d $((cert_left % 3600 / 60)))m"
+                [ "$cert_state" = renewal-due ] && cert_text="$cert_text (renewal due)" ;;
+            *) cert_text="certificate $cert_state" ;;
+        esac
+        [ -n "$cert_text" ] && parts="$parts, $cert_text"
+        echo "$state: $parts"
+        echo "next run: $next_run"
+    fi
+    $usable
+}
+
 # Determine user security level
 determine_security_level() {
     local ssh_cmd ssh_output ssh_exit_code my_level key_server
@@ -1835,6 +1971,19 @@ parse_arguments() {
       VERBOSE=1
       shift
       ;;
+    --json)
+      STATUS_JSON=1
+      if [ "${2:-}" != "--status" ]; then
+        log_error "Option --json needs --status"
+        exit 1
+      fi
+      shift
+      ;;
+    --status)
+      [ "${2:-}" = "--json" ] && STATUS_JSON=1
+      sca_status "${STATUS_JSON:-0}"
+      exit $?
+      ;;
     --kill)
       log_info "Killing all agents and remote connections..."
       kill_all_sca_processes
@@ -1924,7 +2073,7 @@ parse_arguments() {
       # Non-option argument - treat as SSH arguments (alias: "sca host" = "sca --ssh host")
       # ssh has no long options: "sca host --key=local" would fail with "unknown option -- -"
       case "${2:-}" in
-        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--retry|--verbose|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
+        --help|--version|--debug|--reverse|--wait|--env|--shell|--list|--kill|--keep|--retry|--verbose|--status|--json|--level|--level=*|--key|--key=*|--find|--add|--mux=*)
           log_error "Option $2 must come before the host (everything after the host is passed to ssh)"
           exit 1
           ;;
@@ -2022,6 +2171,7 @@ ${B}Options:${R}
   ${C}--list${R}                List all configured hosts
   ${C}--find${R} ${Y}HOSTNAME${R}       Find and display information about a specific host
   ${C}--add${R} ${Y}HOSTNAME${R}        Add a new host to the configuration
+  ${C}--status${R} [${C}--json${R}]     Show the connection state (changes nothing; exit 0 if usable)
   ${C}--kill${R}                Kill all agents and remote connections
   ${C}--keep${R}                Keep the agent running after ssh or the subshell exits
   ${C}--retry${R}               On a failed setup wait and try again (5s, doubling to 60s)

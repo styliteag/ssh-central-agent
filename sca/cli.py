@@ -22,7 +22,8 @@ from .process import kill_all_sca_processes
 SHORT_FLAGS = "hvdrwes"
 LONG_FLAGS = {
     "--help", "--version", "--debug", "--reverse", "--wait", "--env",
-    "--shell", "--list", "--kill", "--keep", "--retry", "--verbose"
+    "--shell", "--list", "--kill", "--keep", "--retry", "--verbose",
+    "--status", "--json"
 }
 LONG_VALUE_OPTIONS = {"--level", "--key", "--find", "--add"}
 
@@ -336,6 +337,7 @@ def _print_help() -> None:
         f"  {C}--list{R}                List all configured hosts",
         f"  {C}--find{R} {Y}HOSTNAME{R}       Find and display information about a specific host",
         f"  {C}--add{R} {Y}HOSTNAME{R}        Add a new host to the configuration",
+        f"  {C}--status{R} [{C}--json{R}]     Show the connection state (changes nothing; exit 0 if usable)",
         f"  {C}--kill{R}                Kill all agents and remote connections",
         f"  {C}--keep{R}                Keep the agent running after ssh or the subshell exits",
         f"  {C}--retry{R}               On a failed setup wait and try again (5s, doubling to 60s)",
@@ -395,6 +397,8 @@ def cli_main() -> Optional[None]:
     parser.add_argument("--keep", action="store_true", help="Keep the agent running after ssh or the subshell exits")
     parser.add_argument("--retry", action="store_true", help="On a failed setup wait and try again (5s, doubling to 60s)")
     parser.add_argument("--verbose", action="store_true", help="Log every sign request: which key from which agent")
+    parser.add_argument("--status", action="store_true", help="Show the connection state and exit (changes nothing)")
+    parser.add_argument("--json", action="store_true", help="With --status: print the state as JSON")
 
     # sca options come first; the rest of the command line is for SSH
     sca_argv, ssh_args = split_argv(sys.argv[1:])
@@ -432,6 +436,14 @@ def cli_main() -> Optional[None]:
     # Set DEBUG environment variable
     if args.debug:
         os.environ["DEBUG"] = "1"
+
+    # Handle --status: read-only, before anything that connects or cleans up
+    if args.json and not args.status:
+        log_error("Option --json needs --status")
+        sys.exit(1)
+    if args.status:
+        from .status import show
+        sys.exit(show(as_json=args.json))
 
     # Handle --kill
     if args.kill_flag:
