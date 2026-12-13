@@ -165,11 +165,12 @@ var TABS = {
                 g.open ? cell("open", "ok") : cell(g.n > 1 ? "" : dur(e.duration_s), "dim")];
       });
     } },
-  egress: { label: "Onward", note: "New connections a user's session opened on a jump host (ProxyJump / ssh -W targets, onward ssh), from the jump hosts' kernel log. Connections the client makes directly are not seen here.",
+  egress: { label: "Onward", note: "Connections a user's session opened from a jump host (ProxyJump / ssh -W targets, onward ssh), from the jump hosts' kernel log; one row per target, repeats within 15 minutes counted. \"no answer\": sshd on the jump host could not connect (target off or refusing); \"pending\": too new to tell. Connections the client makes directly are not seen here.",
     render: function (d, sel) {
-      fill(["When", "User", "Jump host", "To"], rows(d.egress, sel), function (g) {
+      fill(["When", "User", "Jump host", "To", "Result"], rows(d.egress, sel), function (g) {
         var e = g.e, to = (e.to_name ? e.to_name + " (" + e.to + ")" : e.to) + (e.to_port ? ":" + e.to_port : "") + (e.proto && e.proto !== "TCP" ? " " + e.proto : "");
-        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host), cell(to)];
+        var res = g.state === "failed" ? cell("no answer", "crit") : g.state === "pending" ? cell("pending", "dim") : cell(e.proto === "TCP" ? "ok" : "", "ok");
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host), cell(to), res];
       });
     } },
   failed: { label: "Ended during auth", note: "Connections that ended before a login, per host, user and client. A client that offers keys the host does not accept and then gives up shows up here, too. Red: a user with no login or key use in this range.",
@@ -199,10 +200,10 @@ var TAB_ORDER = ["signs", "logins", "egress", "failed", "agents", "users"];
 if (!TABS[TAB]) TAB = "signs";
 
 function counts(d, sel) {
-  if (!sel) return { signs: d.counts.sign, logins: d.counts.login, egress: d.counts.egress || 0, failed: d.counts.login_failed,
+  if (!sel) return { signs: d.counts.sign, logins: d.counts.login, egress: d.counts.egress || 0, egress_failed: d.counts.egress_failed || 0, failed: d.counts.login_failed,
                      agents: d.counts.agent_session, users: Object.keys(d.per_user).length };
   var p = d.per_user[sel] || { signs: 0, logins: 0, failed: 0 };
-  return { signs: p.signs, logins: p.logins, egress: p.egress || 0, failed: p.failed,
+  return { signs: p.signs, logins: p.logins, egress: p.egress || 0, egress_failed: p.egress_failed || 0, failed: p.failed,
            agents: rows(d.agent_sessions, sel).reduce(function (a, g) { return a + g.n; }, 0), users: 1 };
 }
 
@@ -226,6 +227,7 @@ function render() {
     var b = document.createElement("button"); b.type = "button"; b.className = "kpi"; b.style.setProperty("--c", x[2]);
     var v = document.createElement("div"); v.className = "v"; v.textContent = c[x[0]];
     var l = document.createElement("div"); l.className = "l"; l.textContent = x[1];
+    if (x[0] === "egress" && c.egress_failed) l.textContent += " · " + c.egress_failed + " without answer";
     b.append(v, l); b.addEventListener("click", function () { TAB = x[0]; saveTab(); render(); }); k.append(b);
   });
 

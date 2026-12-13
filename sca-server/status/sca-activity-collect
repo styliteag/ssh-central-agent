@@ -81,7 +81,11 @@ CERT_ERR_RE = re.compile(r"^(?:error: )?(Certificate invalid: .{1,80}"
 LOGOUT_RE = re.compile(r"^Disconnected from user (\S+) (\S+) port (\d+)$")
 CLOSED_RE = re.compile(r"^Connection closed by (\S+) port (\d+)$")  # end of a session (no [preauth])
 RELAY_RE = re.compile(r"^(\S+):(\d+) \[[^\]]+\] (\S+) (\S+)/(\S+) \S+ \S+ (\S+) .* bsrc=(\S+):(\S+)$")
-EGRESS_RE = re.compile(r"^sca-egress: .*? SRC=(\S+) DST=(\S+) .*?PROTO=(\S+)(?: SPT=\d+ DPT=(\d+))?.*? UID=(\d+)")
+EGRESS_RE = re.compile(r"^sca-egress: .*? SRC=(\S+) DST=(\S+) .*?PROTO=(\S+)(?: SPT=(\d+) DPT=(\d+))?.*? UID=(\d+)")
+# sshd could not open a forwarded connection (ssh -W / ProxyJump target did not answer or refused)
+FWD_FAIL_RE = re.compile(r"^(?:error: )?connect_to (\S+) port (\d+): failed\.$")
+SYN_RETRY_S = 180  # the kernel resends an unanswered SYN for ~2 min; the log rule sees every resend
+FWD_TIMEOUT_S = 150  # no failure from sshd after this: the onward connection counts as made
 RAGENT_RE = re.compile(r"^ragent-(\d+) ([a-z0-9_-]{1,32}):\d+:([^:]*):(\d+):(\S*?):.*:start$")
 
 
@@ -144,12 +148,13 @@ def parse_egress(t, host, msg, users):
     m = EGRESS_RE.match(msg)
     if not m:
         return None
-    src, dst, proto, dport, uid = m.groups()
+    src, dst, proto, sport, dport, uid = m.groups()
     e = base(t, host, "egress")
     e.update({"user": users.get(uid, "uid " + uid), "uid": int(uid), "from": clean(src, IP_RE),
               "to": clean(dst, IP_RE), "proto": clean(proto, TYPE_RE)})
     if dport:
         e["to_port"] = int(dport)
+        e["from_port"] = int(sport)
     return e
 
 
@@ -192,6 +197,11 @@ def parse_sshd(t, host, msg, counters, open_ports):
             return None
         e = base(t, host, "logout")
         e.update({"user": clean(user, NAME_RE), "from": clean(ip, IP_RE), "port": int(port)})
+        return e
+    m = FWD_FAIL_RE.match(msg)
+    if m:
+        e = base(t, host, "forward_failed")
+        e.update({"to": clean(m.group(1), IP_RE), "to_port": int(m.group(2))})
         return e
     m = CLOSED_RE.match(msg)
     if m and open_ports.pop(m.group(2), None) is not None:
@@ -408,7 +418,34 @@ def prepare(ev):
                 o["duration_s"] = round(e["t"] - o["t"])
     for o in opened.values():
         o["open"] = True
-    return ev
+    # onward connections: one event per connection, not per SYN resend (same source port);
+    # sshd's "connect_to ... failed" marks the oldest open attempt to that target as failed
+    seen, attempts, out = {}, {}, []
+    for e in ev:
+        if e["type"] == "egress":
+            k = (e["host"], e.get("from_port"), e.get("to"), e.get("to_port"), e.get("proto"))
+            if e.get("from_port") is not None and k in seen and e["t"] - seen[k] < SYN_RETRY_S:
+                continue
+            seen[k] = e["t"]
+            if e.get("proto") == "TCP":
+                attempts.setdefault((e["host"], e.get("to"), e.get("to_port")), []).append(e)
+        elif e["type"] == "forward_failed":
+            for a in attempts.get((e["host"], e.get("to"), e.get("to_port")), ()):
+                if not a.get("failed") and 0 <= e["t"] - a["t"] < 2 * FWD_TIMEOUT_S:
+                    a["failed"] = True
+                    break
+            continue
+        out.append(e)
+    return out
+
+
+def egress_state(e, now):
+    """ok, failed (sshd could not connect) or pending (TCP, too new to tell)."""
+    if e.get("failed"):
+        return "failed"
+    if e.get("proto") == "TCP" and now - e["t"] < FWD_TIMEOUT_S:
+        return "pending"
+    return "ok"
 
 
 def build(ev, now, length, step, status, counters, name):
@@ -448,9 +485,12 @@ def build(ev, now, length, step, status, counters, name):
             pu["logins"] += 1
             pu["last_login"] = e["t"]
         elif e["type"] == "egress":
-            bucket("egress", u)
             pu = user_entry(u)
-            pu["egress"] = pu.get("egress", 0) + 1
+            if e.get("failed"):
+                pu["egress_failed"] = pu.get("egress_failed", 0) + 1
+            else:
+                bucket("egress", u)
+                pu["egress"] = pu.get("egress", 0) + 1
         elif e["type"] == "login_failed":
             bucket("failed", e["host"])
             src = e.get("client") or e.get("from") or "?"
@@ -480,6 +520,8 @@ def build(ev, now, length, step, status, counters, name):
             if len(out) >= k:
                 continue
             g = {"e": e, "n": 1, "first": e["t"], "last": e["t"], "open": bool(e.get("open"))}
+            if kind == "egress":
+                g["state"] = egress_state(e, now)
             cur[kk] = g
             out.append(g)
         return out
@@ -494,13 +536,15 @@ def build(ev, now, length, step, status, counters, name):
                                             e.get("purpose"), e.get("target") or e.get("target_key"))),
         "logins": grouped("login", lambda e: (e.get("user"), e["host"], e.get("client") or e.get("from"),
                                               e.get("auth"), e.get("cert_serial"))),
-        "egress": grouped("egress", lambda e: (e.get("user"), e["host"], e.get("to"), e.get("to_port"), e.get("proto"))),
+        "egress": grouped("egress", lambda e: (e.get("user"), e["host"], e.get("to"), e.get("to_port"), e.get("proto"),
+                                               egress_state(e, now))),
         "agent_sessions": grouped("agent_session", lambda e: (e.get("user"), e.get("level"), e.get("client_host"),
                                                               e.get("from")), 100),
         "cert_errors": last("cert_error", 50), "failed": failed[:100],
-        "counts": {k: sum(1 for e in ev if e["type"] == k)
-                   for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error",
-                             "egress")},
+        "counts": {**{k: sum(1 for e in ev if e["type"] == k)
+                      for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error")},
+                   "egress": sum(1 for e in ev if e["type"] == "egress" and not e.get("failed")),
+                   "egress_failed": sum(1 for e in ev if e["type"] == "egress" and e.get("failed"))},
     }
 
 
