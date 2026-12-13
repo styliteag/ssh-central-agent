@@ -23,7 +23,8 @@ def _run_detached_mux(
     primary_sock: str,
     alternate_sock: str,
     log_level: int,
-    log_signs: bool = False
+    log_signs: bool = False,
+    sign_marks: tuple[str, ...] = ()
 ) -> None:
     """
     Entry point of the multiplexer child process.
@@ -39,7 +40,7 @@ def _run_detached_mux(
             pass
 
     agentmux.run_agentmux(ready_pipeout, watch_pid, primary_sock, alternate_sock, log_level,
-                          log_signs=log_signs)
+                          log_signs=log_signs, sign_marks=sign_marks)
 
 
 @contextlib.contextmanager
@@ -104,11 +105,14 @@ def setup_python_multiplexer(
     from .platform_utils import expand_path
     from .socket_utils import verify_socket_working
 
+    # -w without --verbose: every sign shows R1, L1, ... between the dots
+    sign_marks = ("R", "L")
     if reverse:
         # The primary agent must answer, so only a working local agent can lead
         if verify_socket_working(org_ssh_auth_sock):
             log_info("Reversing the order of the agents")
             primary_sock, alternate_sock = org_ssh_auth_sock, sca_ssh_auth_sock
+            sign_marks = ("L", "R")
         else:
             log_warn("Cannot reverse the order of the agents: no working local agent")
     expanded_primary = str(expand_path(primary_sock))
@@ -130,6 +134,8 @@ def setup_python_multiplexer(
     log_level = logging.DEBUG if os.environ.get("DEBUG") == "1" else logging.INFO
     # --verbose: log every sign request (which key, from which agent)
     log_signs = os.environ.get("VERBOSE") == "1"
+    if log_signs or os.environ.get("WAIT") != "1":
+        sign_marks = ()
 
     # Start the handler in a child process and wait for the socket path
     ready_pipein, ready_pipeout = multiprocessing.Pipe()
@@ -139,7 +145,8 @@ def setup_python_multiplexer(
 
     mux_process = multiprocessing.Process(
         target=_run_detached_mux,
-        args=(ready_pipeout, watch_pid, expanded_primary, expanded_alternate, log_level, log_signs),
+        args=(ready_pipeout, watch_pid, expanded_primary, expanded_alternate, log_level, log_signs,
+              sign_marks),
         daemon=True
     )
     # In -e mode the calling shell is not the place for the multiplexer log

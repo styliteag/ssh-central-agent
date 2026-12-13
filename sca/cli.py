@@ -19,7 +19,7 @@ from .platform_utils import expand_path
 from .process import kill_all_sca_processes
 
 # sca's own options; anything else on the command line belongs to ssh
-SHORT_FLAGS = "hvdrwes"
+SHORT_FLAGS = "hVdrwes"
 LONG_FLAGS = {
     "--help", "--version", "--debug", "--reverse", "--wait", "--env",
     "--shell", "--list", "--kill", "--keep", "--retry", "--verbose",
@@ -322,7 +322,7 @@ def _print_help() -> None:
         "",
         f"{B}Options:{R}",
         f"  {C}-h{R}, {C}--help{R}              Show this help message and exit",
-        f"  {C}-v{R}, {C}--version{R}           Show version information and exit",
+        f"  {C}-V{R}, {C}--version{R}           Show version information and exit",
         f"  {C}-d{R}, {C}--debug{R}             Enable debug mode (verbose output)",
         f"  {C}-r{R}, {C}--reverse{R}           Reverse the order of agents when multiplexing",
         f"  {C}-w{R}, {C}--wait{R}              Run in background and monitor connection",
@@ -382,7 +382,7 @@ def cli_main() -> Optional[None]:
     )
 
     parser.add_argument("-h", "--help", action="store_true", help="Show this help message and exit")
-    parser.add_argument("-v", "--version", action="store_true", help="Show version information and exit")
+    parser.add_argument("-V", "--version", action="store_true", help="Show version information and exit")
     parser.add_argument("-d", "--debug", action="store_true", help="Enable debug mode (verbose output)")
     parser.add_argument("-r", "--reverse", action="store_true", help="Reverse the order of agents when multiplexing")
     parser.add_argument("-w", "--wait", action="store_true", help="Run in background and monitor connection, restart if needed")

@@ -112,13 +112,14 @@ def setup_logging(name, level=logging.DEBUG):
 
 
 def run_agentmux(ready_pipeout, parent_pid, upstream_socket,
-                 alternative_socket, log_level=None, log_signs: bool = False):
+                 alternative_socket, log_level=None, log_signs: bool = False,
+                 sign_marks: Sequence[str] | None = None):
     """Initialize logging in child process, then start the mux."""
     if log_level is None:
         log_level = logging.INFO
     setup_logging("sshagentmux", log_level)
     start_agent_mux(ready_pipeout, parent_pid, upstream_socket, alternative_socket,
-                    log_signs=log_signs)
+                    log_signs=log_signs, sign_marks=sign_marks)
 
 
 # SSH agent protocol reply codes used by the multiplexer
@@ -914,6 +915,8 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
         elif not success:
             LOG.warning("SSH sign failed for %s key from %s agent",
                         key_info.get("key_type", "unknown"), agent.label)
+        if success:
+            self.server.mark_sign(agent)
         return response
 
     def _sign_context(self, data: bytes) -> str:
@@ -1035,7 +1038,8 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
                  labels: Sequence[str] | None = None,
                  timeout: float | None = None,
                  list_timeout: float | None = None,
-                 log_signs: bool = False) -> None:
+                 log_signs: bool = False,
+                 sign_marks: Sequence[str] | None = None) -> None:
         if not agent_socks:
             raise ValueError("at least one upstream agent socket is required")
         # XXX BaseServer is an old style class, so we need to explicitly call
@@ -1061,6 +1065,24 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
         self.state_lock = threading.Lock()
         self.logged_keys = set()
         self.last_summary = None
+        # Short mark per agent (e.g. "R", "L"): each sign writes mark + count to stderr
+        self.sign_marks = {agent: mark for agent, mark in zip(self._agents, sign_marks or ())
+                           if mark}
+        self.sign_counts: dict[str, int] = {}
+
+    def mark_sign(self, agent: "UpstreamSocketThread") -> None:
+        """Write the next mark of the agent (R1, L1, R2, ...) to stderr, no newline."""
+        mark = self.sign_marks.get(agent)
+        if not mark:
+            return
+        with self.state_lock:
+            count = self.sign_counts.get(mark, 0) + 1
+            self.sign_counts[mark] = count
+        try:
+            sys.stderr.write(f"{mark}{count}")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
     @staticmethod
     def _default_label(index: int) -> str:
@@ -1106,7 +1128,8 @@ def _install_exit_signals() -> None:
 
 
 def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
-                    alternative_socket, log_signs: bool = False):
+                    alternative_socket, log_signs: bool = False,
+                    sign_marks: Sequence[str] | None = None):
     # generate unique socket path
     if sys.platform == "win32":
         # On Windows, use a named pipe or TCP socket
@@ -1139,7 +1162,7 @@ def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
         raise NotImplementedError("Windows server support requires additional implementation")
 
     server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket,
-                              log_signs=log_signs)
+                              log_signs=log_signs, sign_marks=sign_marks)
     server.log_peer_command = log_signs
 
     # Let parent know the socket is ready

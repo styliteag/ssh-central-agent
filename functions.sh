@@ -1052,17 +1052,23 @@ setup_python_multiplexer() {
     if [ "$VERBOSE" == "1" ]; then
         log_signs_arg="--log-signs"
     fi
+    # -w without --verbose: every sign shows R1, L1, ... between the dots
+    local sign_marks_arg=""
+    if [ -n "$WAIT" ] && [ "$VERBOSE" != "1" ]; then
+        sign_marks_arg="--sign-marks RL"
+    fi
 
     if [ "$REVERSE" == "1" ] && [ -S "$ORG_SSH_AUTH_SOCK" ]; then
         log_info "Reversing the order of the agents"
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
         # Local agent first (primary), remote agent as --socket
         # shellcheck disable=SC1054,SC1009,SC1056,SC1072,SC1073
-        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg)"
+        [ -n "$sign_marks_arg" ] && sign_marks_arg="--sign-marks LR"
+        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg $sign_marks_arg)"
     else
         # Set SSH_AUTH_SOCK to remote agent (primary)
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
-        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg)"
+        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg $sign_marks_arg)"
     fi
     log_info "Python multiplexer started (PID: $OMUX_SSH_AGENT_PID)"
 }
@@ -1936,7 +1942,7 @@ parse_arguments() {
       print_help
       exit 0
       ;;
-    -v|--version)
+    -V|--version)
       echo "SCA - SSH Central Agent (Shell version)" >&2
       echo "Script: $SCA_SCRIPT" >&2
       # Expand socket paths (handle ~)
@@ -2070,7 +2076,7 @@ parse_arguments() {
             print_help
             exit 0
             ;;
-          v)
+          V)
             echo "SCA - SSH Central Agent (Shell version)" >&2
             echo "Script: $SCA_SCRIPT" >&2
             # Expand socket paths (handle ~)
@@ -2209,7 +2215,7 @@ ${B}Usage:${R}  $S [OPTIONS] [user@]hostname [ssh-args ...]
 
 ${B}Options:${R}
   ${C}-h${R}, ${C}--help${R}              Show this help message and exit
-  ${C}-v${R}, ${C}--version${R}           Show version information and exit
+  ${C}-V${R}, ${C}--version${R}           Show version information and exit
   ${C}-d${R}, ${C}--debug${R}             Enable debug mode (verbose output)
   ${C}-r${R}, ${C}--reverse${R}           Reverse the order of agents when multiplexing
   ${C}-w${R}, ${C}--wait${R}              Run in background and monitor connection

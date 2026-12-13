@@ -219,7 +219,7 @@ sca --key=remote user@hostname       # Remote agent only
 
 SCA options go **before** the hostname. Everything from the hostname on is passed to `ssh` unchanged, so `sca host ls -l` or `sca host -v` behave as with plain `ssh`. An SCA option right after the hostname (`sca host --key=local`) is rejected with a hint.
 
-SSH options placed before the hostname need `--` when they would otherwise be read as SCA options (`-v`, `-l`, `-e`, `-w`, `-s`, `-d`, `-r`, `-h`). Using `--` is always safe; everything after it goes to `ssh`:
+SSH options placed before the hostname need `--` when they would otherwise be read as SCA options (`-V`, `-l`, `-e`, `-w`, `-s`, `-d`, `-r`, `-h`). Using `--` is always safe; everything after it goes to `ssh`:
 
 ```bash
 sca --key=remote -- -p9922 root@10.20.3.254 hostname
@@ -255,7 +255,7 @@ started agent running, so later `sca` calls reuse it without asking for the key 
 | `--key=local\|remote\|mux` | Which agent to use: local only, remote only, or both multiplexed (default). Applies to connections, `-e` and the subshell |
 | `-s`, `--shell` | Open a subshell with the agent environment set |
 | `-e`, `--env` | Print environment variables for `eval` |
-| `-w`, `--wait` | Run in the background, monitor the connection, restart it if needed |
+| `-w`, `--wait` | Run in the background, monitor the connection, restart it if needed. Prints a dot per check and a mark per signature: `R1`, `R2`, ... for the remote agent, `L1`, ... for the local one (not with `--verbose`) |
 | `--retry` | With `--wait`: a failed setup or restart waits and tries again |
 | `--keep` | Leave the agent running after ssh or the subshell exits |
 | `--status` | Show the connection state: `ready`, `remote-only`, `stale` or `down`, level, keys, certificate. Changes nothing; exit status 0 if usable. `--status --json` prints all details for scripts |
@@ -267,7 +267,7 @@ started agent running, so later `sca` calls reuse it without asking for the key 
 | `-r`, `--reverse` | Reverse the order of the agents when multiplexing |
 | `-d`, `--debug` | Debug mode (verbose output) |
 | `--verbose` | Log every sign request: which key from which agent (e.g. `sca --wait --verbose`) |
-| `-v`, `--version` | Show version and socket paths |
+| `-V`, `--version` | Show version and socket paths |
 | `-h`, `--help` | Show help |
 | `--` | End of SCA options; the rest goes to `ssh` |
 

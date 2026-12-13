@@ -77,7 +77,8 @@ This is the primary tool for interaction. It runs ssh (or a subshell with `-s`) 
 # Find a specific host
 ./sca --find <hostname>
 
-# Start and wait for connection (useful for background agents)
+# Start and wait for connection (useful for background agents); prints a dot
+# per check and R1, R2, ... / L1, ... per signature from the remote / local agent
 ./sca --wait
 
 # Same, but never give up: a failed setup or restart waits (5s, doubling to
@@ -97,7 +98,7 @@ This is the primary tool for interaction. It runs ssh (or a subshell with `-s`) 
 ./sca --keep <hostname>
 
 # Log every sign request the multiplexer answers: which key from which agent
-# (takes effect when the multiplexer starts; no short form, -v is --version)
+# (takes effect when the multiplexer starts; no short form, -V is --version)
 ./sca --wait --verbose
 
 ```
