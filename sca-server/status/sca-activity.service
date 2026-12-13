@@ -1,0 +1,9 @@
+[Unit]
+Description=SCA activity log: key use, logins, relay connections (JSON Lines and activity.html data)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/sca-activity-collect /etc/sca-activity/activity.toml
+TimeoutStartSec=120
+Nice=10

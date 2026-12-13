@@ -1,0 +1,447 @@
+#!/usr/bin/python3 -I
+"""SCA activity log for the key server (runs as root from sca-activity.timer, every minute).
+
+Usage: sca-activity-collect [CONFIG]   (default /etc/sca-activity/activity.toml or $SCA_ACTIVITY_CONFIG)
+
+1. Reads new journal entries (journal cursors in the state file) from:
+   - the key server: sca-mux@N (key use: "Sign ok/FAILED", needs --log-signs), sshd (logins),
+     haproxy (relay connections; the level is the last digit of the frontend name),
+     ragent (agent sessions of the sca clients, logger lines "ragent-<pid> ...");
+   - the jump hosts over SSH as root: sshd (logins).
+2. Appends one JSON object per event to the log (JSON Lines, append-only, rotated by logrotate).
+3. Writes the summaries for activity.html: activity-<range>.json (10m, 1h, 1d, 7d, 30d, all).
+
+Python 3.11+ (tomllib), stdlib only.
+
+Never written: key material, key comments (they hold card serials), key fingerprints, card serials.
+Written: time, host, user, client address/port, key type and source (yubikey/vtpm), certificate
+key ID and serial, purpose text of a signature (already reduced to printable text by the mux).
+Root logins on the jump hosts from the relay address are the key server's own automation (status,
+sca-manage) and are counted, not logged one by one.
+"""
+import datetime
+import glob
+import gzip
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+DEFAULT_CONFIG = "/etc/sca-activity/activity.toml"
+# set from the config in load_config()
+LOG = "/var/log/sca/events.jsonl"
+STATE = "/var/lib/sca-activity/cursors.json"
+WEB_DIR = "/var/www/sca-status"
+WEB = WEB_DIR + "/activity.json"
+WEB_RANGE = WEB_DIR + "/activity-{}.json"
+BACKFILL = "-7d"
+LEVELS = [1, 2, 3]
+REMOTE = []  # (ssh alias, host name, level)
+RELAY_IP = ""
+LOCAL_HOST = socket.gethostname()
+TITLE = ""
+SSHD = ["-t", "sshd", "-t", "sshd-session"]
+
+CURSOR_RE = re.compile(r"[A-Za-z0-9=;]{10,300}")
+NAME_RE = re.compile(r"[A-Za-z0-9._@-]{1,64}")
+IP_RE = re.compile(r"[0-9A-Fa-f.:]{2,45}")
+TYPE_RE = re.compile(r"[A-Za-z0-9@._-]{1,48}")
+
+SIGN_RE = re.compile(r"^(?:INFO |WARNING )?Sign (ok|FAILED): (\S+) key(?: \(.*?\))? via (\S+) agent for (.+?)"
+                     r"(?: \[(.*?)\])?(?:: (.*))?$")
+PEER_RE = re.compile(r"^(\S+) \(pid (\d+)\)$")
+ACCEPT_RE = re.compile(r"^Accepted (\S+) for (\S+) from (\S+) port (\d+) ssh2(?:: (\S+) \S+"
+                       r"(?: ID (\S+).*? \(serial (\d+)\) CA)?)?")
+FAIL_RES = [
+    # also logged for connections that log in right after (same port): the summary drops those
+    (re.compile(r"^Connection closed by authenticating user (\S+) (\S+) port (\d+) \[preauth\]"), "closed during auth"),
+    (re.compile(r"^Invalid user (\S*) from (\S+) port (\d+)"), "invalid user"),
+    (re.compile(r"^Failed (?:\S+) for (?:invalid user )?(\S+) from (\S+) port (\d+)"), "failed"),
+    (re.compile(r"^error: maximum authentication attempts exceeded for (?:invalid user )?(\S+) from (\S+) port (\d+)"),
+     "too many attempts"),
+]
+CERT_ERR_RE = re.compile(r"^(?:error: )?(Certificate invalid: .{1,80}"
+                         r"|.{0,40}[Cc]ertificate.{0,80}(?:refused|reject|denied|expired).{0,40})$")
+LOGOUT_RE = re.compile(r"^Disconnected from user (\S+) (\S+) port (\d+)$")
+CLOSED_RE = re.compile(r"^Connection closed by (\S+) port (\d+)$")  # end of a session (no [preauth])
+RELAY_RE = re.compile(r"^(\S+):(\d+) \[[^\]]+\] (\S+) (\S+)/(\S+) \S+ \S+ (\S+) .* bsrc=(\S+):(\S+)$")
+RAGENT_RE = re.compile(r"^ragent-(\d+) ([a-z0-9_-]{1,32}):\d+:([^:]*):(\d+):(\S*?):.*:start$")
+
+
+def clean(v, rx, n=64):
+    v = str(v)
+    return v if rx.fullmatch(v) else re.sub(r"[^A-Za-z0-9._@:/ =,+-]", "?", v)[:n]
+
+
+def text(v, n=120):
+    return re.sub(r"[^\x20-\x7e]", "?", str(v))[:n]
+
+
+def journal(cmd_prefix, cursor, remote=None, timeout=60):
+    """-> (entries, last cursor). cmd_prefix: journalctl args (list)."""
+    args = ["journalctl", "-o", "json", "--no-pager", "--output-fields=MESSAGE,_SYSTEMD_UNIT,_COMM"] + cmd_prefix
+    args += ["--after-cursor=" + cursor] if cursor else ["--since=" + BACKFILL]
+    if remote:
+        args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", remote,
+                " ".join(shlex.quote(a) for a in args)]
+    try:
+        p = subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout, errors="replace")
+    except subprocess.TimeoutExpired:
+        return None, cursor
+    if p.returncode != 0:
+        return None, cursor
+    out, last = [], cursor
+    for line in p.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        c = e.get("__CURSOR", "")
+        if CURSOR_RE.fullmatch(c):
+            last = c
+        msg = e.get("MESSAGE")
+        if isinstance(msg, list):  # binary message
+            continue
+        try:
+            t = int(e["__REALTIME_TIMESTAMP"]) / 1e6
+        except (KeyError, ValueError):
+            continue
+        out.append((t, e.get("_SYSTEMD_UNIT", ""), e.get("_COMM", ""), msg or ""))
+    return out, last
+
+
+def base(t, host, typ):
+    return {"ts": datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="milliseconds"),
+            "t": round(t, 3), "host": host, "type": typ}
+
+
+def parse_sshd(t, host, msg, counters, open_ports):
+    """open_ports: {port: login time} of logged human sessions on this host (session ends without a user name)."""
+    m = ACCEPT_RE.match(msg)
+    if m:
+        method, user, ip, port, ktype, kid, serial = m.groups()
+        if host != LOCAL_HOST and user == "root" and ip == RELAY_IP:
+            counters["automation_logins"] = counters.get("automation_logins", 0) + 1
+            return None
+        e = base(t, host, "login")
+        e.update({"user": clean(user, NAME_RE), "from": clean(ip, IP_RE), "port": int(port),
+                  "method": clean(method, TYPE_RE)})
+        if ktype:
+            e["auth"] = "certificate" if ktype.endswith("-CERT") else "key"
+            e["keytype"] = clean(ktype.removesuffix("-CERT"), TYPE_RE)
+        if kid:
+            e["cert_id"] = clean(kid, NAME_RE)
+            e["cert_serial"] = int(serial)
+        open_ports[str(port)] = t
+        return e
+    for rx, reason in FAIL_RES:
+        m = rx.match(msg)
+        if m:
+            user, ip, port = m.groups()
+            e = base(t, host, "login_failed")
+            e.update({"user": clean(user, NAME_RE) if user else "", "from": clean(ip, IP_RE), "port": int(port),
+                      "reason": reason})
+            return e
+    m = CERT_ERR_RE.match(msg)
+    if m:
+        e = base(t, host, "cert_error")
+        e["reason"] = text(m.group(1))
+        return e
+    m = LOGOUT_RE.match(msg)
+    if m:
+        user, ip, port = m.groups()
+        if open_ports.pop(str(port), None) is None:
+            return None
+        e = base(t, host, "logout")
+        e.update({"user": clean(user, NAME_RE), "from": clean(ip, IP_RE), "port": int(port)})
+        return e
+    m = CLOSED_RE.match(msg)
+    if m and open_ports.pop(m.group(2), None) is not None:
+        e = base(t, host, "logout")
+        e.update({"from": clean(m.group(1), IP_RE), "port": int(m.group(2))})
+        return e
+    return None
+
+
+def parse_local(t, unit, comm, msg):
+    m = re.fullmatch(r"sca-mux@([0-9]+)\.service", unit)
+    if m:
+        s = SIGN_RE.match(msg)
+        if not s:
+            return None
+        res, ktype, source, peer, cmd, purpose = s.groups()
+        e = base(t, LOCAL_HOST, "sign")
+        e.update({"level": int(m.group(1)), "ok": res == "ok", "keytype": clean(ktype, TYPE_RE),
+                  "source": clean(source, NAME_RE)})
+        p = PEER_RE.match(peer)
+        if p:
+            e["user"], e["pid"] = clean(p.group(1), NAME_RE), int(p.group(2))
+        else:
+            e["user"] = text(peer, 64)
+        if cmd:
+            e["command"] = text(cmd)
+        if purpose:
+            e["purpose"] = text(purpose)
+        return e
+    if unit == "haproxy.service":
+        r = RELAY_RE.match(msg)
+        if not r:
+            return None
+        cip, cport, fe, _be, srv, _bytes, _bip, bport = r.groups()
+        e = base(t, LOCAL_HOST, "relay")
+        lvl = re.search(r"([0-9]+)$", fe)
+        e.update({"level": int(lvl.group(1)) if lvl else None, "from": clean(cip, IP_RE), "port": int(cport),
+                  "backend": clean(srv, NAME_RE)})
+        if bport.isdigit():
+            e["relay_port"] = int(bport)
+        return e
+    return None
+
+
+def parse_ragent(t, msg):
+    m = RAGENT_RE.match(msg)
+    if not m:
+        return None
+    pid, user, info, _port, from_ip = m.groups()
+    parts = info.split(",")
+    e = base(t, LOCAL_HOST, "agent_session")
+    e.update({"user": clean(user, NAME_RE), "pid": int(pid)})
+    if len(parts) >= 6:
+        if parts[3].isdigit():
+            e["level"] = int(parts[3])
+        e["client_host"] = clean(parts[5], NAME_RE)
+        e["client_user"] = clean(parts[0], NAME_RE)
+    if IP_RE.fullmatch(from_ip or ""):
+        e["from"] = from_ip
+    return e
+
+
+def collect():
+    try:
+        with open(STATE) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    events, status, counters = [], {}, {}
+    open_all = state.setdefault("open", {})
+    for ports in open_all.values():  # forget sessions whose end was never seen
+        for port in [p for p, t in ports.items() if t < time.time() - 7 * 86400]:
+            del ports[port]
+
+    units = [a for n in LEVELS for a in ("-u", f"sca-mux@{n}")] + ["-u", "haproxy"]
+    ent, state["local"] = journal(units, state.get("local"))
+    status[LOCAL_HOST] = ent is not None
+    for t, unit, comm, msg in ent or []:
+        e = parse_local(t, unit, comm, msg)
+        if e:
+            events.append(e)
+    # sshd by tag: session ends are logged from the user's session scope, not from ssh.service
+    ent, state["sshd"] = journal(SSHD, state.get("sshd"))
+    status[LOCAL_HOST] = status[LOCAL_HOST] and ent is not None
+    for t, _u, _c, msg in ent or []:
+        e = parse_sshd(t, LOCAL_HOST, msg, counters, open_all.setdefault(LOCAL_HOST, {}))
+        if e:
+            events.append(e)
+
+    ent, state["ragent"] = journal(["_COMM=logger", "SYSLOG_FACILITY=4"], state.get("ragent"))
+    for t, _u, _c, msg in ent or []:
+        e = parse_ragent(t, msg)
+        if e:
+            events.append(e)
+
+    for alias, name, _lvl in REMOTE:
+        key = "remote:" + alias
+        ent, state[key] = journal(SSHD, state.get(key), remote=alias)
+        status[name] = ent is not None
+        for t, _u, _c, msg in ent or []:
+            e = parse_sshd(t, name, msg, counters, open_all.setdefault(name, {}))
+            if e:
+                events.append(e)
+
+    events.sort(key=lambda e: e["t"])
+    if events:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        with os.fdopen(fd, "a") as f:
+            for e in events:
+                f.write(json.dumps(e, separators=(",", ":")) + "\n")
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    write_atomic(STATE, state)
+    return status, counters
+
+
+def read_events(since):
+    files = sorted(glob.glob(LOG + "-*"), key=os.path.getmtime) + [LOG]
+    for path in files:
+        if os.path.getmtime(path) < since:
+            continue
+        opener = gzip.open if path.endswith(".gz") else open
+        try:
+            with opener(path, "rt", errors="replace") as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if e.get("t", 0) >= since:
+                        yield e
+        except OSError:
+            continue
+
+
+# (name, length in seconds or None for everything, bucket seconds, rebuild interval in seconds)
+RANGES = [("10m", 600, 30, 0), ("1h", 3600, 60, 0), ("1d", 86400, 900, 0), ("7d", 7 * 86400, 3600, 0),
+          ("30d", 30 * 86400, 6 * 3600, 300), ("all", None, 86400, 300)]
+
+
+def prepare(ev):
+    """Links and pairs over all events: client address via relay, false failures, session duration."""
+    # jump-host logins arrive from the relay; the relay line with the same backend port names the client
+    relay = {}
+    for e in ev:
+        if e["type"] == "relay" and e.get("relay_port"):
+            relay.setdefault((e.get("level"), e["relay_port"]), []).append(e)
+    level_of_host = {name: lvl for _a, name, lvl in REMOTE}
+    for e in ev:
+        if e["type"] in ("login", "login_failed", "logout") and e["host"] in level_of_host and e.get("from") == RELAY_IP:
+            for r in relay.get((level_of_host[e["host"]], e.get("port")), ()):
+                if abs(r["t"] - e["t"]) < 600:
+                    e["client"] = r["from"]
+                    break
+    # "closed during auth" on a port that logged in right after is part of a normal login
+    logged_in = {}
+    for e in ev:
+        if e["type"] == "login":
+            logged_in.setdefault((e["host"], e.get("port")), []).append(e["t"])
+    ev = [e for e in ev if not (e["type"] == "login_failed" and e.get("reason") == "closed during auth"
+                               and any(abs(t - e["t"]) < 5 for t in logged_in.get((e["host"], e.get("port")), ())))]
+    # session duration: logout with the same host/port
+    opened = {}
+    for e in ev:
+        if e["type"] == "login":
+            opened[(e["host"], e.get("port"))] = e
+        elif e["type"] == "logout":
+            o = opened.pop((e["host"], e.get("port")), None)
+            if o:
+                o["duration_s"] = round(e["t"] - o["t"])
+    for o in opened.values():
+        o["open"] = True
+    return ev
+
+
+def build(ev, now, length, step, status, counters, name):
+    if length is None:
+        first = min((e["t"] for e in ev), default=now)
+        n = max(1, int(now // step) - int(first // step) + 1)
+    else:
+        n = length // step
+    start_b = int(now // step) - n + 1
+    since = start_b * step if length is None else now - length
+    ev = [e for e in ev if e["t"] >= since]
+
+    def bucket(kind, key):
+        b = series.setdefault(kind, {}).setdefault(key, [0] * n)
+        i = int(e["t"] // step) - start_b
+        if 0 <= i < n:
+            b[i] += 1
+
+    def user_entry(u):
+        return per_user.setdefault(u, {"signs": 0, "signs_failed": 0, "logins": 0, "failed": 0, "last_sign": None,
+                                       "last_login": None, "sources": {}})
+
+    series, per_user, failed_src = {}, {}, {}
+    for e in ev:
+        u = e.get("user") or "?"
+        if e["type"] == "sign":
+            bucket("sign", u)
+            pu = user_entry(u)
+            pu["signs"] += 1
+            pu["signs_failed"] += 0 if e.get("ok") else 1
+            pu["last_sign"] = e["t"]
+            k = "L{} {}".format(e.get("level"), e.get("source"))
+            pu["sources"][k] = pu["sources"].get(k, 0) + 1
+        elif e["type"] == "login":
+            bucket("login", u)
+            pu = user_entry(u)
+            pu["logins"] += 1
+            pu["last_login"] = e["t"]
+        elif e["type"] == "login_failed":
+            bucket("failed", e["host"])
+            src = e.get("client") or e.get("from") or "?"
+            k = (e["host"], u, src, e.get("reason"))
+            failed_src[k] = failed_src.get(k, 0) + 1
+    for (_h, u, _s, _r), c in failed_src.items():
+        if u in per_user:
+            per_user[u]["failed"] += c
+    known = set(per_user)
+    failed = sorted(({"host": h, "user": u, "from": s, "reason": r, "count": c, "known_user": u in known}
+                     for (h, u, s, r), c in failed_src.items()), key=lambda x: -x["count"])
+
+    def last(kind, k):
+        return [e for e in ev if e["type"] == kind][-k:][::-1]
+
+    return {
+        "generated": int(now), "title": TITLE, "range": name, "since": int(since), "window_start": start_b * step,
+        "bucket_s": step, "buckets": n,
+        "sources_ok": status, "automation_logins_this_run": counters.get("automation_logins", 0),
+        "per_user": per_user, "series": series,
+        "signs": last("sign", 300), "logins": last("login", 300),
+        "agent_sessions": last("agent_session", 100), "cert_errors": last("cert_error", 50),
+        "failed": failed[:100], "relay": last("relay", 100),
+        "counts": {k: sum(1 for e in ev if e["type"] == k)
+                   for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error")},
+    }
+
+
+def summary(status, counters):
+    now = time.time()
+    due = [r for r in RANGES if not r[3] or not os.path.exists(WEB_RANGE.format(r[0]))
+           or os.path.getmtime(WEB_RANGE.format(r[0])) < now - r[3]]
+    longest = max((r[1] or 10 ** 10) for r in due)
+    # pair sessions over a day more than the longest range, so sessions that began earlier get their duration
+    ev = prepare(list(read_events(0 if longest >= 10 ** 10 else now - longest - 86400)))
+    for name, length, step, _every in due:
+        out = build(ev, now, length, step, status, counters, name)
+        write_atomic(WEB_RANGE.format(name), out, mode=0o644)
+        if name == "7d":
+            write_atomic(WEB, out, mode=0o644)  # older name, kept for links
+
+
+def write_atomic(path, obj, mode=0o600):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, separators=(",", ":"))
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def load_config(path):
+    global LOG, STATE, WEB_DIR, WEB, WEB_RANGE, BACKFILL, LEVELS, REMOTE, RELAY_IP, LOCAL_HOST, TITLE
+    with open(path, "rb") as f:
+        cfg = tomllib.load(f)
+    LOG = cfg.get("log", LOG)
+    STATE = cfg.get("state", STATE)
+    WEB_DIR = cfg.get("web_dir", WEB_DIR)
+    WEB, WEB_RANGE = WEB_DIR + "/activity.json", WEB_DIR + "/activity-{}.json"
+    BACKFILL = "-{}d".format(int(cfg.get("backfill_days", 7)))
+    LEVELS = [int(n) for n in cfg.get("levels", LEVELS)]
+    RELAY_IP = cfg.get("relay_address", RELAY_IP)
+    LOCAL_HOST = cfg.get("host", LOCAL_HOST)
+    TITLE = cfg.get("title", TITLE)
+    REMOTE = [(r["ssh"], r["name"], int(r["level"])) for r in cfg.get("remote", [])]
+    for alias, name, _lvl in REMOTE:
+        if not NAME_RE.fullmatch(alias) or not NAME_RE.fullmatch(name):
+            sys.exit(f"sca-activity-collect: bad remote entry {alias!r}")
+
+
+if __name__ == "__main__":
+    load_config(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SCA_ACTIVITY_CONFIG", DEFAULT_CONFIG))
+    st, cnt = collect()
+    summary(st, cnt)
