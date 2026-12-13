@@ -4,7 +4,8 @@ Render the sca-server templates with values from config.env.
 
 Reads config.env (or the file given with --config), replaces @NAME@ in every
 *.in file under key-server/ and vtpm-backend/ and writes the result to out/.
-Files whose name contains @LEVEL@ are rendered once per level in SCA_LEVELS.
+Files whose name contains @LEVEL@ are rendered once per level in SCA_LEVELS;
+in them, a value NAME_L<level> (e.g. SCA_JUMP_HOST_L2) is also available as @NAME@.
 Other files are copied unchanged. Nothing is installed; review out/ and copy
 the files to the hosts by hand (see README.md).
 """
@@ -69,6 +70,9 @@ def render(config: Path, out: Path) -> int:
                     local = dict(values, LEVEL=level or "@LEVEL@")
                     if level is not None:
                         local["SCA_MUX_ORDER_LINES"] = mux_order_lines(values, level)
+                        # per-level values: NAME_L<level> is available as @NAME@ in per-level files
+                        suffix = f"_L{level}"
+                        local.update({k.removesuffix(suffix): v for k, v in values.items() if k.endswith(suffix)})
                     target.write_text(substitute(path.read_text(encoding="utf-8"), local, str(rel)),
                                       encoding="utf-8")
                 else:

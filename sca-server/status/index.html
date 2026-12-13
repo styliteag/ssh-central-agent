@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SCA status</title>
+<!-- Static status page for an SCA key server. Loads status.json (written by sca-status-collect)
+     from the same directory every 30 s. No external resources; all text is set via textContent. -->
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9; --text: #17181c; --dim: #6a6d78; --panel: #fff; --line: #e3e5ea; --head: #f0f2f5;
+  --okc: #1f8a5b; --warnc: #b7791f; --critc: #c53030; --nac: #8a8d96; --accent: #2f5bd0;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #121317; --text: #e7e8ec; --dim: #9497a3; --panel: #1b1c22; --line: #2c2e36; --head: #22242b;
+          --okc: #3fbf86; --warnc: #e0a43a; --critc: #f0605a; --nac: #6d707a; --accent: #7fa4ff; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body { font: 15px/1.45 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif; }
+.frame { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
+h1 { font-size: 1.5rem; margin: 0; }
+nav { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; margin: 6px 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+nav a { color: var(--accent); text-decoration: none; font-size: .92rem; }
+nav a:hover { text-decoration: underline; }
+nav .stamp { margin-left: auto; color: var(--dim); font-size: .85rem; }
+.state { display: flex; align-items: baseline; gap: 16px; margin: 0 0 16px; flex-wrap: wrap; }
+.state .word { font-size: 1.9rem; font-weight: 700; }
+.state .sub { color: var(--dim); }
+body[data-overall="ok"] .state .word { color: var(--okc); }
+body[data-overall="warn"] .state .word { color: var(--warnc); }
+body[data-overall="crit"] .state .word { color: var(--critc); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; align-items: start; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0 14px 12px; }
+section[hidden] { display: none; }
+section h2 { margin: 0 -14px 10px; padding: 8px 14px; font-size: .95rem; background: var(--head); border-bottom: 1px solid var(--line);
+  border-radius: 10px 10px 0 0; display: flex; justify-content: space-between; align-items: center; }
+section.wide { grid-column: 1 / -1; }
+h3 { margin: 14px 0 4px; font-size: .85rem; color: var(--dim); }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; color: var(--dim); font-weight: 600; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+td { padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: none; }
+td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pill { display: inline-block; min-width: 50px; text-align: center; padding: 0 9px; border-radius: 10px; color: #fff; font-size: .78rem; font-weight: 600; }
+.ok { background: var(--okc); } .warn { background: var(--warnc); } .crit { background: var(--critc); } .na { background: var(--nac); }
+.units { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+.units span { border-radius: 10px; padding: 1px 9px; color: #fff; font-size: .8rem; white-space: nowrap; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 0; }
+.kv dt { color: var(--dim); }
+.kv dd { margin: 0; }
+</style>
+</head>
+<body data-overall="na">
+<div class="frame">
+  <h1 id="title">SCA status</h1>
+  <nav>
+    <a href="#users">Users</a> <a href="#levels">Levels</a> <a href="#local">Key server</a> <a href="#remote">Hosts</a>
+    <a href="#reach">Reachability</a> <a href="#certs">Certificates</a> <a href="#sync">sca-manage</a>
+    <span class="stamp" id="stamp">—</span>
+  </nav>
+  <div class="state"><span class="word" id="word">Loading</span><span class="sub" id="sub">loading status…</span></div>
+  <div class="grid">
+    <section id="users" class="wide"><h2><span>Users</span><span id="us-s"></span></h2>
+      <table><thead><tr><th>User</th><th>Online now</th><th>Online since</th><th>Last login</th><th>Where</th><th>Auth</th><th class="n">Logins</th></tr></thead><tbody id="us"></tbody></table>
+      <h3>Recent logins</h3>
+      <table><thead><tr><th>Time</th><th>User</th><th>Host</th><th>From</th><th>Auth</th></tr></thead><tbody id="ul"></tbody></table></section>
+    <section id="levels" class="wide"><h2><span>SSH agents per level</span><span id="lv-s"></span></h2>
+      <table><thead><tr><th>Level</th><th class="n">YubiKey</th><th class="n">vTPM</th><th class="n">Mux (offered)</th><th>State</th></tr></thead><tbody id="lv"></tbody></table></section>
+    <section id="local"><h2><span>Key server</span><span id="lo-s"></span></h2><dl class="kv" id="lo-kv"></dl><div class="units" id="lo-u"></div></section>
+    <section id="net" hidden><h2><span>NetBird</span><span id="nb-s"></span></h2><dl class="kv" id="nb"></dl></section>
+    <section id="remote" class="wide"><h2><span>Managed hosts</span><span id="re-s"></span></h2>
+      <table><thead><tr><th>Host</th><th>Role</th><th class="n">Uptime</th><th>Kernel</th><th>Failed units</th><th>Watched units</th><th>Reboot</th><th>Time</th><th>State</th></tr></thead><tbody id="re"></tbody></table></section>
+    <section id="reach"><h2><span>Reachability</span><span id="tc-s"></span></h2>
+      <table><thead><tr><th>Target</th><th class="n">ms</th><th>State</th></tr></thead><tbody id="tc"></tbody></table></section>
+    <section id="certs"><h2><span>Certificate broker</span><span id="br-s"></span></h2><dl class="kv" id="br"></dl></section>
+    <section id="sync" class="wide" hidden><h2><span>sca-manage</span><span id="sm-s"></span></h2>
+      <table><thead><tr><th>Node</th><th>Pending changes</th><th>State</th></tr></thead><tbody id="sm"></tbody></table></section>
+  </div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const RANK = { na: 0, ok: 1, warn: 2, crit: 3 };
+const WORD = { ok: "All good", warn: "Check", crit: "Problem", na: "No data" };
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = String(text); if (cls) e.className = cls; return e; }
+function pill(state, label) { return el("span", label || { ok: "OK", warn: "Check", crit: "Fail", na: "n/a" }[state], "pill " + state); }
+function worst(list) { return list.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), "ok"); }
+function dur(s) { if (s == null) return "—"; const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? d + "d " + h + "h" : h ? h + "h " + m + "m" : m + "m"; }
+function ago(t) { return t ? dur(Date.now() / 1000 - t) + " ago" : "never"; }
+const fmt = (t) => t ? new Date(t * 1000).toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : "—";
+function row(cells, num) { const tr = el("tr"); cells.forEach((c, i) => { const td = el("td"); if (c && c.nodeType) td.append(c); else td.textContent = c == null ? "—" : c;
+  if (num && num.includes(i)) td.className = "n"; tr.append(td); }); return tr; }
+function kv(dl, pairs) { dl.replaceChildren(); for (const [k, v] of pairs) { dl.append(el("dt", k)); const dd = el("dd"); if (v && v.nodeType) dd.append(v); else dd.textContent = v == null ? "—" : v; dl.append(dd); } }
+function head(id, st) { $(id).replaceChildren(pill(st)); return st; }
+function unitList(units) { const bad = Object.entries(units || {}).filter(([, v]) => v !== "active"); return bad.length ? bad.map(([k, v]) => k + " " + v).join(", ") : (Object.keys(units || {}).length ? "all active" : "—"); }
+
+function render(d) {
+  const states = []; const age = Date.now() / 1000 - d.generated; const L = d.local;
+  $("title").textContent = d.title; document.title = d.title + " · status";
+  // users
+  const exclude = new Set(d.user_hosts_exclude || []);
+  const hosts = [{ name: L.hostname, sessions: L.sessions || {}, logins: L.logins || [], local: true }].concat(
+    d.remote.filter((r) => !exclude.has(r.name) && !exclude.has(r.ssh)).map((r) => ({ name: r.name, sessions: r.sessions || {}, logins: r.logins || [] })));
+  const users = {}; const all = [];
+  for (const h of hosts) {
+    for (const [u, v] of Object.entries(h.sessions)) {
+      const e = users[u] ||= { online: [], since: null, last: null, n: 0 };
+      e.online.push(h.name + (v.count > 1 ? " ×" + v.count : ""));
+      if (v.since && (!e.since || v.since < e.since)) e.since = v.since;
+    }
+    for (const l of h.logins) {
+      all.push({ ...l, host: h.name, local: h.local });
+      const e = users[l.user] ||= { online: [], since: null, last: null, n: 0 };
+      e.n++; if (!e.last || l.t > e.last.t) e.last = { ...l, host: h.name };
+    }
+  }
+  const us = $("us"); us.replaceChildren();
+  for (const [u, e] of Object.entries(users).sort((a, b) => (b[1].last?.t || 0) - (a[1].last?.t || 0))) {
+    us.append(row([u, e.online.length ? pill("ok", "online") : pill("na", "offline"),
+      e.since ? fmt(e.since) + " (" + dur(Date.now() / 1000 - e.since) + ")" : "—",
+      e.last ? fmt(e.last.t) + " (" + ago(e.last.t) + ")" : "—",
+      (e.last ? e.last.host : "") + (e.online.length ? (e.last ? " · " : "") + "now: " + e.online.join(", ") : ""),
+      e.last ? e.last.auth + " (" + e.last.keytype + ")" : "—", e.n], [6]));
+  }
+  if (!us.children.length) us.append(row(["no user logins in the period", "", "", "", "", "", ""]));
+  $("us-s").textContent = Object.values(users).filter((e) => e.online.length).length + " online";
+  all.sort((a, b) => b.t - a.t); const ul = $("ul"); ul.replaceChildren(); const seen = {}; let shown = 0;
+  for (const l of all) {  // one row per user+host within 15 min (ssh opens many connections)
+    const k = l.user + "|" + l.host; if (seen[k] && seen[k] - l.t < 900) continue; seen[k] = l.t;
+    ul.append(row([fmt(l.t), l.user, l.host, l.local ? l.from : l.from + " (via key server)", l.auth + " (" + l.keytype + ")"]));
+    if (++shown >= 25) break;
+  }
+  // levels
+  const lv = $("lv"); lv.replaceChildren(); const ls = [];
+  for (const l of d.levels) {
+    const e = l.expected; let st = "ok";
+    if (l.mux_keys == null || l.mux_keys < 1) st = "crit";
+    else if (l.yubikey_keys !== e.yubikey_keys || l.vtpm_keys !== e.vtpm_keys || l.mux_keys !== e.mux_keys) st = "warn";
+    ls.push(st); lv.append(row(["Level " + l.level, l.yubikey_keys, l.vtpm_keys, l.mux_keys, pill(st)], [1, 2, 3]));
+  }
+  states.push(head("lv-s", ls.length ? worst(ls) : "na"));
+  // key server
+  const bad = Object.entries(L.units || {}).filter(([, v]) => v !== "active");
+  let lst = bad.length || (L.failed_units || []).length ? "crit" : "ok";
+  if (lst === "ok" && (L.reboot_required || !L.ntp_synced || L.disk_root_used_pct > 85)) lst = "warn";
+  states.push(head("lo-s", lst));
+  kv($("lo-kv"), [["Host", L.hostname], ["Kernel", L.kernel], ["Uptime", dur(L.uptime_s)], ["Load", (L.load || []).join(" ")],
+    ["Disk /", L.disk_root_used_pct + " %"], ["Time sync", L.ntp_synced ? pill("ok", "synced") : pill("warn", "not synced")],
+    ["Reboot", L.reboot_required ? pill("warn", "required") : pill("ok", "no")], ["Failed", (L.failed_units || []).join(", ") || "none"]]);
+  const u = $("lo-u"); u.replaceChildren();
+  for (const [k, v] of Object.entries(L.units || {})) { const s = el("span", k, v === "active" ? "ok" : "crit"); s.title = v; u.append(s); }
+  // netbird (optional)
+  const N = d.netbird; $("net").hidden = !N;
+  if (N) {
+    states.push(head("nb-s", N.ok && N.management === "Connected" && N.signal === "Connected" ? "ok" : "crit"));
+    kv($("nb"), [["IP", N.ip], ["Management", N.management], ["Signal", N.signal], ["Relays", N.relays], ["Peers", N.peers]]);
+  }
+  // remote hosts
+  const re = $("re"); re.replaceChildren(); const rs = [];
+  for (const r of d.remote) {
+    let st = !r.reachable || r.hostname_ok === false || (r.failed_units || []).length ? "crit" : "ok";
+    if (Object.values(r.units || {}).some((v) => v !== "active")) st = "crit";
+    if (st === "ok" && (r.reboot_required || r.ntp_synced === false)) st = "warn";
+    rs.push(st);
+    re.append(row([r.name + (r.reachable && r.hostname_ok === false ? " (answers as " + r.hostname + "!)" : ""), r.role,
+      r.reachable ? dur(r.uptime_s) : "—", r.kernel, r.reachable ? ((r.failed_units || []).join(", ") || "none") : "unreachable",
+      unitList(r.units), r.reachable ? (r.reboot_required ? pill("warn", "required") : pill("ok", "no")) : "—",
+      r.reachable ? (r.ntp_synced ? pill("ok", "synced") : pill("warn", "not synced")) : "—", pill(st)], [2]));
+  }
+  states.push(head("re-s", rs.length ? worst(rs) : "na"));
+  // tcp
+  const tc = $("tc"); tc.replaceChildren(); const ts = [];
+  for (const t of d.tcp) { const st = t.ok ? "ok" : "crit"; ts.push(st); tc.append(row([t.label, t.ms, pill(st)], [1])); }
+  states.push(head("tc-s", ts.length ? worst(ts) : "na"));
+  // broker
+  const B = d.broker; const cab = B.ca_backend || {};
+  const caHost = d.remote.find((r) => r.ssh === cab.host || r.name === cab.host);
+  const caState = caHost && cab.unit ? (caHost.units || {})[cab.unit] : null;
+  const bst = !B.socket || (L.units || {})[B.unit] !== "active" || (caState && caState !== "active") ? "crit" : B.errors_24h ? "warn" : "ok";
+  states.push(head("br-s", bst));
+  kv($("br"), [["Socket", B.socket ? "listening" : "missing"], ["Issued (24 h)", B.issued_24h], ["Last issued", ago(B.last_issued)],
+    ["Errors (24 h)", B.errors_24h], ["CA backend", caState ? (cab.host + ": " + cab.unit + " " + caState) : "—"]]);
+  // sca-manage (optional)
+  const S = d.sca_manage; $("sync").hidden = !S;
+  if (S) {
+    const sm = $("sm"); sm.replaceChildren(); const ss = [];
+    for (const [node, v] of Object.entries(S.nodes || {})) {
+      const st = v.error ? "crit" : v.in_sync ? "ok" : "warn"; ss.push(st);
+      sm.append(row([node, v.error || (v.pending.length ? v.pending.join("; ") : "in sync"), pill(st, v.error ? "Fail" : v.in_sync ? "Sync" : "Drift")]));
+    }
+    if (S.error) { ss.push("crit"); sm.append(row(["—", S.error, pill("crit")])); }
+    const w = ss.length ? worst(ss) : "na";
+    $("sm-s").replaceChildren(el("span", "checked " + ago(S.checked) + " "), pill(w)); states.push(w);
+  }
+  let overall = worst(states);
+  if (age > 300) overall = "crit"; else if (age > 150 && overall === "ok") overall = "warn";
+  document.body.dataset.overall = overall;
+  $("word").textContent = WORD[overall];
+  $("sub").textContent = "data " + ago(d.generated) + " · collected in " + d.duration_s + " s" + (age > 150 ? " · collector stale!" : "");
+  $("stamp").textContent = fmt(d.generated);
+}
+
+async function load() {
+  try {
+    const r = await fetch("status.json?" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (e) {
+    document.body.dataset.overall = "crit"; $("word").textContent = "No data"; $("sub").textContent = String(e);
+  }
+}
+load(); setInterval(load, 30000);
+</script>
+</body>
+</html>

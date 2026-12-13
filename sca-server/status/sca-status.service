@@ -1,0 +1,9 @@
+[Unit]
+Description=SCA status page collector (writes status.json for the static status page)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/sca-status-collect /etc/sca-status/status.toml
+TimeoutStartSec=150
+Nice=10

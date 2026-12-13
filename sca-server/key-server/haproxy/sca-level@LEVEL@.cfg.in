@@ -1,0 +1,27 @@
+# SCA level @LEVEL@ relay (HAProxy, TCP mode). Rendered from sca-server/key-server/haproxy/.
+# Wire contract with the client: the jump host of level @LEVEL@ is reached at the key server
+# address on port 990@LEVEL@ (host entry sca-jmp-level@LEVEL@). HAProxy passes the TCP stream
+# unchanged to the jump host, so SSH stays end-to-end between client and jump host: the client
+# sees the jump host's host key, and the jump host sees the key server address as the source
+# (allow only that address on the jump host, e.g. sca-manage settings.jump_sources).
+#
+# Install: copy to /etc/haproxy/conf.d/ and load the directory. Debian: in /etc/default/haproxy set
+# EXTRAOPTS="-S /run/haproxy-master.sock -f /etc/haproxy/conf.d" (keep the unit's default -S).
+# Or append the snippets to /etc/haproxy/haproxy.cfg.
+# Check with: haproxy -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d
+# Long timeouts: SSH sessions stay open for days; a short timeout would cut idle sessions.
+# No "check" on the server line: TCP health checks would log a closed connection on the
+# jump host every few seconds.
+
+frontend sca-jump-level@LEVEL@
+    bind :990@LEVEL@
+    mode tcp
+    option tcplog
+    timeout client 3d
+    default_backend sca-jump-level@LEVEL@
+
+backend sca-jump-level@LEVEL@
+    mode tcp
+    timeout connect 5s
+    timeout server 3d
+    server jump-level@LEVEL@ @SCA_JUMP_HOST@:@SCA_JUMP_PORT@

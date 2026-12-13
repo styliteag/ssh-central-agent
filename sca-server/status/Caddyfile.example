@@ -1,0 +1,22 @@
+# Example: serve the status page only on an internal name and address, with a certificate from an
+# internal ACME CA. Replace status.example.internal, 192.0.2.3 and the CA URL/root with yours.
+# Anyone who can reach this page sees users, hosts and login times: keep it on an internal network.
+{
+	acme_ca https://ca.example.internal/acme/acme/directory
+	acme_ca_root /usr/local/share/ca-certificates/internal-root-ca.crt
+}
+
+status.example.internal {
+	bind 192.0.2.3
+	root * /var/www/sca-status
+	file_server
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+		-Server
+	}
+	header /status.json Cache-Control "no-store"
+}

@@ -1,0 +1,66 @@
+# sca-status-collect configuration. Copy to /etc/sca-status/status.toml and adjust.
+# Documentation addresses (192.0.2.x) and example names: replace them with yours.
+
+title = "SCA key server"
+output = "/var/www/sca-status/status.json"   # index.html must be in the same directory
+
+[local]
+# systemd units on the key server whose state is shown (missing ones show as "inactive")
+units = [
+  "ssh", "haproxy", "pcscd.socket",
+  "yubikey-agent-level1", "yubikey-agent-level2", "yubikey-agent-level3",
+  "sca-mux@1", "sca-mux@2", "sca-mux@3",
+  "sca-vtpm-bridge@1", "sca-vtpm-bridge@2", "sca-vtpm-bridge@3",
+  "sca-ca-broker",
+]
+
+[levels]
+numbers = [1, 2, 3]
+# {level} is replaced by the level number; "" disables a column
+yubikey_socket = "/run/yubikey-agent/yubikey-agent-level{level}.sock"
+vtpm_socket = "/run/sca-mux/vtpm-{level}/agent.sock"
+mux_socket = "/run/sca-mux/level-{level}/agent.sock"
+expected = { yubikey_keys = 1, vtpm_keys = 1, mux_keys = 2 }
+
+[netbird]
+enabled = false   # true: show `netbird status` (management, signal, peers)
+
+[broker]
+unit = "sca-ca-broker"
+socket = "/run/sca-ca/broker.sock"
+# the CA agent on the vTPM backend: host = a [[remote]] ssh alias or name
+ca_backend = { host = "vtpm", unit = "sca-ca-agent" }
+
+[sca_manage]
+command = "/usr/local/sbin/sca-manage"   # remove to hide the panel
+every = 300                               # seconds between checks (they SSH to every node)
+cache = "/var/lib/sca-status/sca-manage.json"
+
+[users]
+days = 7                                  # login history period
+service_prefixes = ["scafwd", "scamux", "sca-ca", "scaca"]   # tunnel/service accounts, not people
+exclude_hosts = ["vtpm"]                  # hosts whose logins are only service tunnels
+
+# Remote hosts, probed over SSH as root (BatchMode; pin their host keys in root's known_hosts first).
+# name = expected hostname (a mismatch is shown as an error); units = extra units to watch.
+[[remote]]
+ssh = "vtpm"
+name = "sca-vtpm"
+role = "vTPM agents + user CA"
+units = ["sca-agent@1", "sca-agent@2", "sca-agent@3", "sca-ca-agent"]
+
+[[remote]]
+ssh = "jump-l1"
+name = "jump-l1"
+role = "jump host level 1"
+
+# Plain TCP reachability checks (connect only, no login)
+[[tcp]]
+label = "HAProxy level 1"
+host = "127.0.0.1"
+port = 9901
+
+[[tcp]]
+label = "USB hub (VirtualHere)"
+host = "192.0.2.9"
+port = 7575

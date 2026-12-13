@@ -1,0 +1,252 @@
+#!/usr/bin/python3 -I
+"""
+sca-status-collect: status collector for an SCA key server (run as root from sca-status.timer).
+
+Reads a TOML config (default /etc/sca-status/status.toml, or the path in $SCA_STATUS_CONFIG or the
+first argument) and writes status.json for the static status page (index.html next to it).
+
+Read-only checks: local units, SSH agent key COUNTS per level, NetBird (optional), the certificate
+broker, remote hosts over SSH (BatchMode, host keys must be pinned), plain TCP reachability,
+`sca-manage check --json`, user sessions and recent SSH logins.
+Never outputs key material, key comments, card serials, fingerprints or certificate key IDs:
+only counts, states, names and timestamps.
+
+Python 3.11+ (tomllib), stdlib only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+DEFAULT_CONFIG = "/etc/sca-status/status.toml"
+
+# Per-host probe: fixed lines, then "@@U unit state", "@@S user since", "@@L time user from type".
+PROBE = r"""
+h=$(hostname); up=$(cut -d' ' -f1 /proc/uptime); k=$(uname -r)
+f=$(systemctl --failed --no-legend --plain | awk '{print $1}' | paste -sd,)
+rr=no; [ -e /run/reboot-required ] && rr=yes
+ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+la=$(cut -d' ' -f1-3 /proc/loadavg)
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$h" "$up" "$k" "$f" "$rr" "$ntp" "$la"
+for u in $SCA_UNITS; do echo "@@U $u $(systemctl is-active "$u" 2>/dev/null)"; done
+for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '$2>=1000 && $6=="user"{print $1}'); do
+  echo "@@S $(loginctl show-session "$s" -p Name --value) $(loginctl show-session "$s" -p Timestamp --value)"
+done
+journalctl -u ssh -u sshd --since "-${SCA_DAYS}d" -o short-unix --no-pager 2>/dev/null | grep ' Accepted ' |
+  grep -v ' for root ' | tail -300 |
+  sed -nE 's/^([0-9]+)\.[0-9]+ .* Accepted [a-z-]+ for ([a-z0-9_.-]+) from ([0-9a-f.:]+) port [0-9]+ ssh2: ([A-Z0-9-]+) .*/@@L \1 \2 \3 \4/p'
+"""
+
+
+def run(cmd: list[str], timeout: float = 15, env: dict | None = None, stdin: str | None = None) -> tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, input=stdin, check=False)
+        return r.returncode, r.stdout
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return -1, type(e).__name__
+
+
+def agent_count(sock: str) -> int | None:
+    if not os.path.exists(sock):
+        return None
+    rc, out = run(["ssh-add", "-l"], timeout=20, env=dict(os.environ, SSH_AUTH_SOCK=sock))
+    if rc == 1 and "no identities" in out:
+        return 0
+    if rc != 0:
+        return None
+    return len([line for line in out.splitlines() if line.strip()])
+
+
+def tcp_entry(label: str, host: str, port: int) -> dict:
+    t = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=3):
+            return {"label": label, "host": host, "port": port, "ok": True,
+                    "ms": round((time.monotonic() - t) * 1000)}
+    except OSError:
+        return {"label": label, "host": host, "port": port, "ok": False, "ms": None}
+
+
+def parse_probe(out: str, service_users: tuple[str, ...]) -> dict:
+    lines = out.split("\n")
+    d: dict = {"units": {}, "sessions": {}, "logins": []}
+    if len(lines) < 7:
+        return d
+    h, up, k, f, rr, ntp, la = lines[:7]
+    try:
+        uptime = int(float(up))
+    except ValueError:
+        uptime = None
+    d.update({"hostname": h, "uptime_s": uptime, "kernel": k, "failed_units": [x for x in f.split(",") if x],
+              "reboot_required": rr == "yes", "ntp_synced": ntp == "yes", "load": la.split()})
+    for line in lines[7:]:
+        parts = line.split()
+        if line.startswith("@@U ") and len(parts) >= 3:
+            d["units"][parts[1]] = parts[2]
+        elif line.startswith("@@S ") and len(parts) >= 3:
+            try:  # "Sun 2026-12-13 01:44:46 CET" (local time)
+                since: int | None = int(time.mktime(time.strptime(" ".join(parts[3:5]), "%Y-%m-%d %H:%M:%S")))
+            except (ValueError, IndexError):
+                since = None
+            e = d["sessions"].setdefault(parts[1], {"count": 0, "since": None})
+            e["count"] += 1
+            if since and (e["since"] is None or since < e["since"]):
+                e["since"] = since
+        elif line.startswith("@@L ") and len(parts) == 5 and not parts[2].startswith(service_users):
+            d["logins"].append({"t": int(parts[1]), "user": parts[2], "from": parts[3],
+                                "auth": "certificate" if parts[4].endswith("-CERT") else "key",
+                                "keytype": parts[4].removesuffix("-CERT")})
+    d["logins"] = d["logins"][-200:]
+    return d
+
+
+def probe_env(units: list[str], days: int) -> str:
+    return f"SCA_UNITS='{' '.join(u for u in units if all(c.isalnum() or c in '@._-' for c in u))}'; SCA_DAYS={int(days)}\n"
+
+
+def local_host(cfg: dict, service_users: tuple[str, ...]) -> dict:
+    units = cfg.get("local", {}).get("units", [])
+    _rc, out = run(["bash", "-s"], timeout=30, stdin=probe_env(units, cfg.get("users", {}).get("days", 7)) + PROBE)
+    d = parse_probe(out, service_users)
+    st = os.statvfs("/")
+    d["disk_root_used_pct"] = round(100 * (1 - st.f_bavail / st.f_blocks))
+    return d
+
+
+def remote_host(r: dict, days: int, service_users: tuple[str, ...]) -> dict:
+    d = {"ssh": r["ssh"], "name": r.get("name", r["ssh"]), "role": r.get("role", ""), "reachable": False}
+    t = time.monotonic()
+    rc, out = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", r["ssh"], "bash", "-s"],
+                  timeout=30, stdin=probe_env(r.get("units", []), days) + PROBE)
+    if rc != 0:
+        return d
+    p = parse_probe(out, service_users)
+    if "hostname" not in p:
+        return d
+    d.update(p)
+    d["reachable"] = True
+    d["rtt_ms"] = round((time.monotonic() - t) * 1000)
+    d["hostname_ok"] = p["hostname"] == d["name"]
+    return d
+
+
+def levels(cfg: dict) -> list[dict]:
+    c = cfg.get("levels", {})
+    socks = {"yubikey_keys": c.get("yubikey_socket", "/run/yubikey-agent/yubikey-agent-level{level}.sock"),
+             "vtpm_keys": c.get("vtpm_socket", "/run/sca-mux/vtpm-{level}/agent.sock"),
+             "mux_keys": c.get("mux_socket", "/run/sca-mux/level-{level}/agent.sock")}
+    expected = c.get("expected", {"yubikey_keys": 1, "vtpm_keys": 1, "mux_keys": 2})
+    res = []
+    for n in c.get("numbers", [1, 2, 3]):
+        e = {"level": n, "expected": expected}
+        for k, pattern in socks.items():
+            e[k] = agent_count(pattern.format(level=n)) if pattern else None
+        res.append(e)
+    return res
+
+
+def netbird(cfg: dict) -> dict | None:
+    if not cfg.get("netbird", {}).get("enabled", False):
+        return None
+    rc, out = run(["netbird", "status"], timeout=10)
+    info: dict = {"ok": rc == 0}
+    for line in out.splitlines():
+        k, _, v = line.partition(":")
+        k, v = k.strip(), v.strip()
+        if k in ("Management", "Signal", "Relays"):
+            info[k.lower()] = v.split()[0] if v else ""
+        elif k == "NetBird IP":
+            info["ip"] = v
+        elif k == "Peers count":
+            info["peers"] = v.split()[0] if v else ""
+    return info
+
+
+def broker(cfg: dict) -> dict:
+    c = cfg.get("broker", {})
+    unit = c.get("unit", "sca-ca-broker")
+    _rc, out = run(["journalctl", "-u", unit, "--since", "-24h", "--no-pager", "-o", "json", "--output-fields=MESSAGE"])
+    issued, errors, last = 0, 0, None
+    for line in out.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = str(e.get("MESSAGE", "")).lower()
+        if "issued" in msg:
+            issued += 1
+            last = int(e["__REALTIME_TIMESTAMP"]) // 1_000_000
+        elif any(w in msg for w in ("error", "denied", "refus", "failed")):
+            errors += 1
+    return {"unit": unit, "socket": os.path.exists(c.get("socket", "/run/sca-ca/broker.sock")),
+            "issued_24h": issued, "errors_24h": errors, "last_issued": last,
+            "ca_backend": c.get("ca_backend", {})}
+
+
+def sca_manage(cfg: dict) -> dict | None:
+    c = cfg.get("sca_manage", {})
+    cmd = c.get("command")
+    if not cmd:
+        return None
+    cache = c.get("cache", "/var/lib/sca-status/sca-manage.json")
+    try:
+        if time.time() - os.path.getmtime(cache) < c.get("every", 300):
+            with open(cache, encoding="utf-8") as f:
+                return json.load(f)
+    except (OSError, ValueError):
+        pass
+    rc, out = run([cmd, "check", "--json"], timeout=120)
+    res: dict = {"checked": int(time.time()), "rc": rc, "nodes": {}}
+    try:
+        for node, v in json.loads(out).items():
+            real = [ch for ch in (v.get("changes", []) if isinstance(v, dict) else []) if not ch.get("info")]
+            res["nodes"][node] = {"in_sync": not real, "pending": [ch.get("what", "") for ch in real],
+                                  "error": v.get("error") if isinstance(v, dict) else None}
+    except ValueError:
+        res["error"] = "no JSON from sca-manage check"
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    write(cache, res)
+    return res
+
+
+def write(path: str, obj: dict) -> None:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def main() -> int:
+    path = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SCA_STATUS_CONFIG", DEFAULT_CONFIG)
+    with open(path, "rb") as f:
+        cfg = tomllib.load(f)
+    t0 = time.time()
+    users = cfg.get("users", {})
+    service_users = tuple(users.get("service_prefixes", ["scafwd", "scamux", "sca-ca", "scaca"]))
+    days = users.get("days", 7)
+    status = {
+        "title": cfg.get("title", "SCA key server"),
+        "generated": int(t0),
+        "local": local_host(cfg, service_users),
+        "levels": levels(cfg),
+        "netbird": netbird(cfg),
+        "broker": broker(cfg),
+        "remote": [remote_host(r, days, service_users) for r in cfg.get("remote", [])],
+        "tcp": [tcp_entry(t["label"], t["host"], int(t["port"])) for t in cfg.get("tcp", [])],
+        "sca_manage": sca_manage(cfg),
+        "user_hosts_exclude": users.get("exclude_hosts", []),
+    }
+    status["duration_s"] = round(time.time() - t0, 1)
+    write(cfg.get("output", "/var/www/sca-status/status.json"), status)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -79,6 +79,8 @@ Rules that keep the levels apart:
 | `../sshagentmux.py` | the mux itself (same file on key server and backend) |
 | `key-server/ca/` | certificate broker, `sca-cert` command, `principals.conf` |
 | `manage/sca-manage` | users, keys, groups and jump hosts from one desired-state file |
+| `key-server/haproxy/sca-level@LEVEL@.cfg.in` | relay: key server port 990N → level-N jump host (HAProxy) |
+| `status/` | optional status page: collector, static page, units (see `status/README.md`) |
 | `vtpm-backend/ca/`, `sshd_config.d/61-sca-ca.conf.in`, `sca-fwd/authorized_keys-ca.in` | user CA: signer, CA agent, tunnel login |
 
 ## Installation
@@ -276,10 +278,22 @@ So the key server address must accept SSH for level N on port 990N. Two ways:
 
 - **Separate jump host per level (recommended).** The jump hosts are their own machines.
   `sca-manage` sets them up (accounts, user CA, sshd on port 9922 by default, firewall).
-  Its firewall admits SSH only from `jump_sources`, the key server address. You need a
-  relay at the key server address that passes port 990N on to the level-N jump host and
-  that the jump host sees as coming from `jump_sources` (e.g. destination NAT with
-  masquerading, or a TCP proxy). **This relay is not part of this repository.**
+  Its firewall admits SSH only from `jump_sources`, the key server address. A relay on the
+  key server passes port 990N on to the level-N jump host: HAProxy in TCP mode, one
+  snippet per level from `key-server/haproxy/` (addresses from `SCA_JUMP_HOST_L<N>` and
+  `SCA_JUMP_PORT` in `config.env`). SSH stays end-to-end, so the client sees the jump
+  host's own host key, and the jump host sees the key server as the source.
+  ```sh
+  apt install haproxy
+  install -d /etc/haproxy/conf.d
+  install -m 0644 out/key-server/haproxy/sca-level*.cfg /etc/haproxy/conf.d/
+  # Debian/Ubuntu: load the directory, keeping the unit's default master socket
+  echo 'EXTRAOPTS="-S /run/haproxy-master.sock -f /etc/haproxy/conf.d"' >> /etc/default/haproxy
+  haproxy -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d && systemctl restart haproxy
+  ss -tln | grep -E ':990[1-3] '
+  ```
+  When you replace a jump host, give the new one the old host keys (or tell the users):
+  clients pin the key under `[key server]:990N`, not under the jump host's address.
 - **sshd on the key server itself**, listening on 9901–9903 as well. Simple, but all
   levels then share one machine and one network position.
 
