@@ -85,6 +85,7 @@ p.note { color: var(--dim); font-size: .85rem; margin: 10px 0 0; }
   <div class="toolbar">
     <span class="seg" id="ranges"></span>
     <label>User <select id="user"><option value="">all</option></select></label>
+    <label title="Short sessions (under 5 s) the sca client opens on start and reconnect, next to its agent session"><input type="checkbox" id="checks"> client checks</label>
     <span class="src" id="src"></span>
   </div>
   <div class="kpis" id="kpis"></div>
@@ -146,7 +147,9 @@ function purpose(e, g) {
 }
 
 /* rows come grouped from the collector: {e: newest event, n, first, last, open}, newest first */
-function rows(list, sel) { return (list || []).filter(function (g) { return !sel || g.e.user === sel; }); }
+function rows(list, sel) { return (list || []).filter(function (g) { return (!sel || g.e.user === sel) && (SHOW_CHECKS || g.e.purpose !== "check"); }); }
+var SHOW_CHECKS = false;
+try { SHOW_CHECKS = localStorage.getItem("sca-activity-checks") === "1"; } catch (e) {}
 function when(g) { return g.n > 1 ? fmt(g.first).slice(0, -3) + " – " + hm(g.last) : fmt(g.last); }
 function withCount(td, g) { if (g.n > 1) { var s = document.createElement("span"); s.className = "x"; s.textContent = "×" + g.n; td.append(s); } return td; }
 
@@ -171,7 +174,7 @@ var TABS = {
                 e.target ? cell(e.target) : e.target_key ? cell(e.target_key, "dim") : cell("")];
       });
     } },
-  logins: { label: "Logins", note: "Logins on the key server and the jump hosts; the same user, host, client and purpose again within 15 minutes is one row. Purpose on the key server: \"agent\" = the sca client opened an agent session (ragent), \"certificate\" = it fetched a certificate, \"check\" = a session shorter than 5 s, \"shell\" = anything else. On a jump host: \"jump → target\" = the onward connection that followed (ProxyJump / ssh -W), \"shell\" = none followed; \"?\" = before the jump host logged onward connections. The login to the target itself is signed by the agent: see Key use. Auth: the key the client logged in with (its own key, or a certificate for it).",
+  logins: { label: "Logins", note: "Logins on the key server and the jump hosts; the same user, host, client and purpose again within 15 minutes is one row. Purpose on the key server: \"agent\" = the sca client opened an agent session (ragent), \"certificate\" = it fetched a certificate, \"check\" = a session shorter than 5 s (hidden unless \"client checks\" is on), \"shell\" = anything else. On a jump host: \"jump → target\" = the onward connection that followed (ProxyJump / ssh -W), \"shell\" = none followed; \"?\" = before the jump host logged onward connections. The login to the target itself is signed by the agent: see Key use. Auth: the key the client logged in with (its own key, or a certificate for it).",
     render: function (d, sel) {
       fill(["When", "User", "Host", "Purpose", "From", "Auth", "Session"], rows(d.logins, sel), function (g) {
         var e = g.e, from = e.client ? e.client + " (via relay)" : e.from;
@@ -216,7 +219,15 @@ var TABS = {
 var TAB_ORDER = ["signs", "logins", "egress", "failed", "agents", "users"];
 if (!TABS[TAB]) TAB = "signs";
 
+function checks(d, sel) {
+  var s = (d.series.login_check || {}), n = 0;
+  Object.keys(s).forEach(function (u) { if (!sel || u === sel) n += sum(s[u]); });
+  return SHOW_CHECKS ? 0 : n;
+}
 function counts(d, sel) {
+  var c = counts0(d, sel); c.logins -= checks(d, sel); return c;
+}
+function counts0(d, sel) {
   if (!sel) return { signs: d.counts.sign, logins: d.counts.login, egress: d.counts.egress || 0, egress_failed: d.counts.egress_failed || 0, failed: d.counts.login_failed,
                      agents: d.counts.agent_session, users: Object.keys(d.per_user).length };
   var p = d.per_user[sel] || { signs: 0, logins: 0, failed: 0 };
@@ -247,7 +258,7 @@ function render() {
     if (x[0] === "egress" && c.egress_failed) l.textContent += " · " + c.egress_failed + " without answer";
     if (x[0] === "logins" && !sel && d.counts.login_purpose) {
       var lp = d.counts.login_purpose;
-      l.textContent += " · " + ["jump", "agent", "certificate", "shell", "check", "unknown"].filter(function (k) { return lp[k]; }).map(function (k) { return lp[k] + " " + k; }).join(", ");
+      l.textContent += " · " + ["jump", "agent", "certificate", "shell", "check", "unknown"].filter(function (k) { return lp[k] && (k !== "check" || SHOW_CHECKS); }).map(function (k) { return lp[k] + " " + k; }).join(", ");
     }
     b.append(v, l); b.addEventListener("click", function () { TAB = x[0]; saveTab(); render(); }); k.append(b);
   });
@@ -265,6 +276,10 @@ function render() {
       Object.keys(s).forEach(function (h) { values = addSeries(values, s[h]); });
     } else if (sel) values = s[sel] ? s[sel].slice() : null;
     else Object.keys(s).forEach(function (u) { values = addSeries(values, s[u]); });
+    if (x[0] === "logins" && SHOW_CHECKS) {
+      var sc = d.series.login_check || {};
+      Object.keys(sc).forEach(function (u) { if (!sel || u === sel) values = addSeries(values, sc[u]); });
+    }
     values = values || new Array(d.buckets).fill(0);
     var max = Math.max.apply(null, values.concat([1]));
     var l = document.createElement("div"); l.className = "lab"; l.textContent = x[1];
@@ -299,6 +314,12 @@ function load() {
     .catch(function () { $("src").className = "src bad"; $("src").textContent = "activity-" + RANGE + ".json could not be read"; });
 }
 $("user").addEventListener("change", function () { if (DATA) render(); });
+$("checks").checked = SHOW_CHECKS;
+$("checks").addEventListener("change", function () {
+  SHOW_CHECKS = $("checks").checked;
+  try { localStorage.setItem("sca-activity-checks", SHOW_CHECKS ? "1" : "0"); } catch (e) {}
+  if (DATA) render();
+});
 RANGES.forEach(function (r) {
   var b = document.createElement("button"); b.type = "button"; b.textContent = r[1]; b.dataset.r = r[0];
   b.addEventListener("click", function () { RANGE = r[0]; history.replaceState(null, "", "#" + RANGE); mark(); load(); });

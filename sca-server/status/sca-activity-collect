@@ -553,7 +553,7 @@ def build(ev, now, length, step, status, counters, name):
             k = "L{} {}".format(e.get("level"), e.get("source"))
             pu["sources"][k] = pu["sources"].get(k, 0) + 1
         elif e["type"] == "login":
-            bucket("login", u)
+            bucket("login_check" if e.get("purpose") == "check" else "login", u)
             pu = user_entry(u)
             pu["logins"] += 1
             purposes[e.get("purpose", "shell")] = purposes.get(e.get("purpose", "shell"), 0) + 1
