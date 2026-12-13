@@ -268,7 +268,6 @@ client config (`templates/config_single.j2`) fixes where it looks for them:
 
 | Client alias | Address | Port |
 |---|---|---|
-| `sca-jmp-level0` | key server address | key server sshd port (the key server itself is the hop) |
 | `sca-jmp-level1` | key server address | 9901 |
 | `sca-jmp-level2` | key server address | 9902 |
 | `sca-jmp-level3` | key server address | 9903 |

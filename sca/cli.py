@@ -326,7 +326,7 @@ def _print_help() -> None:
         f"  {C}-r{R}, {C}--reverse{R}           Reverse the order of agents when multiplexing",
         f"  {C}-w{R}, {C}--wait{R}              Run in background and monitor connection",
         f"  {C}-e{R}, {C}--env{R}               Output environment variables in shell format",
-        f"  {C}-l{R}, {C}--level{R} {Y}LEVEL{R}       Set security level (0-3, default: auto-detect)",
+        f"  {C}-l{R}, {C}--level{R} {Y}LEVEL{R}       Set security level (1-3, default: auto-detect)",
         f"  {C}--key{R} {Y}{{local,remote,mux}}{R}",
         "                          Specify which key to use",
         f"                            {Y}local{R}:  Use local SSH agent only",
@@ -385,7 +385,7 @@ def cli_main() -> Optional[None]:
     parser.add_argument("-r", "--reverse", action="store_true", help="Reverse the order of agents when multiplexing")
     parser.add_argument("-w", "--wait", action="store_true", help="Run in background and monitor connection, restart if needed")
     parser.add_argument("-e", "--env", dest="shell_mode", action="store_true", help="Output environment variables in shell format")
-    parser.add_argument("-l", "--level", type=int, help="Set security level (0-3, default: auto-detect)")
+    parser.add_argument("-l", "--level", type=int, help="Set security level (1-3, default: auto-detect)")
     parser.add_argument("--key", choices=["local", "remote", "mux"], help="Specify which key to use")
     parser.add_argument("--list", dest="list_hosts_flag", action="store_true", help="List all configured hosts")
     parser.add_argument("--find", dest="find_hostname", type=str, help="Find and display information about a specific host")

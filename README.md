@@ -7,7 +7,7 @@
 The **SSH Central Agent (SCA)** is a gateway system that:
 
 - **Centralizes SSH agent management** - Combines local and remote SSH keys into a single, unified agent
-- **Provides multi-level access control** - Routes connections through security-level-based jump hosts (levels 0-3)
+- **Provides multi-level access control** - Routes connections through security-level-based jump hosts (levels 1-3)
 - **Enables seamless authentication** - Allows you to use keys from different sources (local YubiKey, remote server agents, etc.) simultaneously
 - **Manages secure connections** - Handles SSH agent forwarding and multiplexing automatically
 
@@ -86,7 +86,7 @@ will log in with.
 
 **Interested in Enterprise Deployment?**
 
-If your company is interested in implementing this SSH gateway architecture with centralized YubiKey management, we can help with setup and deployment. Please contact us for assistance with:
+If your company is interested in implementing this SSH gateway architecture with centralized YubiKey management, we can help with setup and deployment. Contact [Stylite AG](https://stylite.de) for assistance with:
 
 - Architecture design and planning
 - Jump host and YubiKey server configuration
@@ -101,7 +101,7 @@ On your machine (macOS or Linux):
 
 - **Python 3.12 or later** (`python3 --version`). No pip packages are needed.
 - **OpenSSH 9.4 or later** (`ssh -V`). The generated config uses `Tag` and `Match tagged`.
-- **socat**. Host entries first try a direct connection with `socat` and fall back to the jump host.
+- **socat** (`brew install socat` on macOS, `apt install socat` on Debian/Ubuntu). Host entries first try a direct connection with `socat` and fall back to the jump host.
 - **An account on the key server**, with your public key and a level group (see
   [Deployment Overview](#deployment-overview)).
 
@@ -207,41 +207,20 @@ ssh-add ~/.ssh/id_ed25519
 
 ### Usage
 
-Start a shell with access to remote keys using the SSH Central Agent:
+`sca` is an SSH command with an agent attached: positional arguments are SSH arguments.
+
+**Connect to a host:**
 
 ```bash
-sca -s
-```
-
-Or use `eval \`sca -e\`` to set the SSH agent in your current shell (similar to `ssh-agent -s`):
-
-```bash
-eval `sca -e --key=local`
-# Now SSH_AUTH_SOCK is set in your current shell
-ssh-add -l  # List available keys
-```
-
-**Show version information:**
-```bash
-sca -v          # Show version and socket paths
-sca --version   # Same as above
-sca --help      # Show help message
-```
-
-**Direct SSH Connection:**
-
-Positional arguments are automatically treated as SSH arguments - `sca` is an SSH tool by default:
-
-```bash
-sca user@hostname                    # Connect using multiplexed agent (default)
+sca user@hostname                    # Connect using the multiplexed agent (default)
 sca user@hostname ls -l              # Run a command on the host
-sca --key=local user@hostname        # Connect using local agent
-sca --key=remote user@hostname       # Connect using remote agent
+sca --key=local user@hostname        # Local agent only
+sca --key=remote user@hostname       # Remote agent only
 ```
 
 SCA options go **before** the hostname. Everything from the hostname on is passed to `ssh` unchanged, so `sca host ls -l` or `sca host -v` behave as with plain `ssh`. An SCA option right after the hostname (`sca host --key=local`) is rejected with a hint.
 
-SSH options placed before the hostname need `--` when they would otherwise be read as SCA options (`-v`, `-l`, `-e`, `-w`, `-s`, `-d`, `-r`, `-h`). Using `--` is always safe:
+SSH options placed before the hostname need `--` when they would otherwise be read as SCA options (`-v`, `-l`, `-e`, `-w`, `-s`, `-d`, `-r`, `-h`). Using `--` is always safe; everything after it goes to `ssh`:
 
 ```bash
 sca --key=remote -- -p9922 root@10.20.3.254 hostname
@@ -249,84 +228,50 @@ sca --key=local -- -o StrictHostKeyChecking=no user@host
 sca --key=mux -- -p9922 -v user@hostname
 ```
 
-All arguments after `--` are passed directly to `ssh`, so you can use any SSH options:
+**Open a subshell** with the agent set, and use plain `ssh` inside it:
 
 ```bash
-sca --key=local -- -p9922 -v user@hostname
-sca --key=mux -- user@hostname "command to run"
-```
-
-**Subshell Mode:**
-
-Use `-s` or `--shell` to open a subshell with the MUX agent environment set, instead of connecting to a host:
-
-```bash
-sca -s                               # Open subshell with MUX agent environment
-sca --shell                          # Same as above
-sca --shell --key=local              # Subshell with local agent only
+sca -s                               # Subshell with the multiplexed agent
+sca --shell --key=local              # Subshell with the local agent only
 ```
 
 With `--key`, the subshell's `SSH_AUTH_SOCK` is the chosen agent. Hosts whose SSH config sets `IdentityAgent` (the SCA hosts and jump hosts) still use the multiplexed agent.
 
+**Set the agent in your current shell** (like `ssh-agent -s`):
+
+```bash
+eval `sca -e --key=local`
+ssh-add -l  # List available keys
+```
+
+**Agent lifetime:** when ssh or the subshell exits, sca stops the agent it started for that
+run. An agent that was already running is reused and left alone. `--keep` leaves a newly
+started agent running, so later `sca` calls reuse it without asking for the key again.
+`sca --wait` keeps the agent running in the background and restarts the connection if needed.
+
 ### Command Options
 
-**Key Selection** (`--key` applies to direct connections, to `-e` and to the subshell):
-```bash
-sca --key=local user@host    # Local agent only
-sca --key=remote user@host   # Remote agent only
-sca --key=mux user@host      # Multiplexed agent (local + remote, default)
-```
+| Option | Effect |
+|---|---|
+| `--key=local\|remote\|mux` | Which agent to use: local only, remote only, or both multiplexed (default). Applies to connections, `-e` and the subshell |
+| `-s`, `--shell` | Open a subshell with the agent environment set |
+| `-e`, `--env` | Print environment variables for `eval` |
+| `-w`, `--wait` | Run in the background, monitor the connection, restart it if needed |
+| `--retry` | With `--wait`: a failed setup or restart waits and tries again |
+| `--keep` | Leave the agent running after ssh or the subshell exits |
+| `--kill` | Kill all agents and connections, remove the socket files |
+| `--list` | List all configured hosts |
+| `--find HOSTNAME` | Show the entry of a host |
+| `--add HOSTNAME` | Add a host entry (see [Host Entries](#host-entries)) |
+| `-l`, `--level LEVEL` | Use a lower security level than your own (1-3, default: auto-detect) |
+| `-r`, `--reverse` | Reverse the order of the agents when multiplexing |
+| `-d`, `--debug` | Debug mode (verbose output) |
+| `--verbose` | Log every sign request: which key from which agent (e.g. `sca --wait --verbose`) |
+| `-v`, `--version` | Show version and socket paths |
+| `-h`, `--help` | Show help |
+| `--` | End of SCA options; the rest goes to `ssh` |
 
-**Host Management:**
-```bash
-sca --list              # List all configured hosts
-sca --find hostname     # Find and display information about a specific host
-sca --add hostname      # Add a new host to the configuration
-```
-
-**Direct SSH Connection (default):**
-```bash
-sca user@host                          # Connect using multiplexed agent (default)
-sca user@host ls -l                    # Everything after the host is passed to ssh
-sca --key=local user@host              # Connect using local agent
-sca --key=remote user@host             # Connect using remote agent
-sca --key=remote -- -p9922 root@10.20.3.254 hostname  # Use -- for SSH options starting with -
-sca --key=mux -- -p9922 user@host     # Connect using multiplexed agent with options
-```
-
-When ssh or the subshell exits, sca stops the agent it started for that run.
-An agent that was already running is reused and left alone. `--keep` leaves a
-newly started agent running, so later `sca` calls reuse it without asking for
-the key again.
-
-**Subshell Mode:**
-```bash
-sca -s                                 # Open subshell with MUX agent environment
-sca --shell                            # Same as above
-sca --shell --key=local                # Subshell with local agent only
-```
-
-**Advanced Options:**
-```bash
-sca -s                  # Open a subshell with the MUX agent environment set
-sca -e --key=local      # Output env vars for eval (use with eval \`sca -e --key=local\`)
-sca --wait              # Run in background and monitor connection, restart if needed
-sca --wait --retry      # Same, but a failed setup or restart waits and tries again
-sca --kill              # Kill all agents and connections, remove socket files
-sca --keep user@host    # Leave the agent running after ssh or the subshell exits
-sca -d                  # Enable debug mode (verbose output)
-sca --wait --verbose    # Log every sign request: which key from which agent
-sca -r                  # Reverse the order of agents when multiplexing
-sca -l 2                # Set security level (0-3, default: auto-detect)
-sca -v, --version       # Show version information and exit
-sca -h, --help          # Show help message and exit
-```
-
-**Combined Options:**
-```bash
-sca -dr --key=local     # Debug mode + reverse agent order
-sca --wait --key=local  # Background monitoring mode
-```
+Short options combine: `sca -dr --key=local`.
 
 ## Host Entries
 
@@ -390,7 +335,7 @@ Use `sca`. Keep `sca.sh` only for legacy workflows or comparison.
 
 ## SSH Agent Multiplexing
 
-The system uses the built-in Python multiplexer (`sshagentmux.py`) to combine local and remote SSH agents into a single socket. No external multiplexer is supported.
+`sca` uses its built-in Python multiplexer (`sca/agentmux.py`; standalone twin: `sshagentmux.py`) to combine the local and the remote SSH agent into a single socket. No external multiplexer is supported. The legacy `sca.sh` still accepts `--mux=rust` for [ssh-agent-mux](https://github.com/overhacked/ssh-agent-mux); that path is not maintained.
 
 ## SSH Certificates
 

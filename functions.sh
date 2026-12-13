@@ -2007,7 +2007,7 @@ ${B}Options:${R}
   ${C}-r${R}, ${C}--reverse${R}           Reverse the order of agents when multiplexing
   ${C}-w${R}, ${C}--wait${R}              Run in background and monitor connection
   ${C}-e${R}, ${C}--env${R}               Output environment variables in shell format
-  ${C}-l${R}, ${C}--level${R} ${Y}LEVEL${R}       Set security level (0-3, default: auto-detect)
+  ${C}-l${R}, ${C}--level${R} ${Y}LEVEL${R}       Set security level (1-3, default: auto-detect)
   ${C}--key${R} ${Y}{local,remote,mux}${R}
                           Specify which key to use
                             ${Y}local${R}:  Use local SSH agent only

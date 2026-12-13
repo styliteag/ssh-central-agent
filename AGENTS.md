@@ -1,31 +1,33 @@
 # AGENTS.md
 
 ## Project Overview
-**SSH Secure Gateway (SCA)** - where **SCA** stands for **SSH Central Agent** - is a sophisticated, secure, multi-level SSH access system. It allows users to connect to remote hosts via a centralized jump host infrastructure while maintaining access to both local and remote SSH keys through a custom agent multiplexer.
+**SCA** (**SSH Central Agent**) is a multi-level SSH access system. It allows users to connect to remote hosts via a centralized jump host infrastructure while maintaining access to both local and remote SSH keys through a custom agent multiplexer.
 
 The system implements SSH agent multiplexing to combine local and remote SSH keys (e.g., a local YubiKey agent and a remote server agent) into a single socket, allowing users to maintain their authentication while accessing different security levels.
+
+This file covers the client. The server side is in `sca-server/README.md`; the overall picture and the machine recipes are in `docs/` (start with `docs/architecture.md`).
 
 ## Architecture
 The system relies on three main pillars:
 
-1.  **Level-Based Access Control**: Users are assigned security levels (0-3) that determine which jump hosts they can access. Access is enforced via specific jump hosts (e.g., `sca-jmp-level1`).
-2.  **SSH Agent Multiplexing**: The `sshagentmux.py` Python daemon acts as a proxy, combining multiple SSH agents into a single socket. This allows authentication challenges to be satisfied by keys from either source.
-3.  **Dynamic Configuration**: The system uses Ansible and Jinja2 templates to generate split SSH config files (`config_single` for Host blocks, `config_match` for Match blocks) that are included from `~/.ssh/config` alongside per-host files from `hosts/`.
+1.  **Level-Based Access Control**: Users are assigned security levels (1-3) that determine which jump hosts they can access. Access is enforced via specific jump hosts (e.g., `sca-jmp-level1`).
+2.  **SSH Agent Multiplexing**: The Python multiplexer (`sca/agentmux.py`, embedded in `sca`; standalone twin `sshagentmux.py`) acts as a proxy, combining multiple SSH agents into a single socket. This allows authentication challenges to be satisfied by keys from either source.
+3.  **Dynamic Configuration**: The installer (`sca/install.py`, Python stdlib only) renders Jinja-style templates into split SSH config files (`config_single` for Host blocks, `config_match` for Match blocks) that are included from `~/.ssh/config` alongside per-host files from `hosts/`.
 
 ### Key Architecture Patterns
 -   **Socket-based Communication**: Uses Unix sockets for SSH agent communication (`~/.ssh/scadev-agent.sock`, `~/.ssh/scadev-mux.sock`).
--   **Multi-level Jump Hosts**: `sca-jmp-level0` through `sca-jmp-level3`.
--   **Host Aliasing**: Multiple aliases per host for different connection modes (`*_my`, `*_local`, `*_org`, `*_mux`, `*_direct`).
+-   **Multi-level Jump Hosts**: `sca-jmp-level1` through `sca-jmp-level3`, reached at the key server address on ports 9901-9903. `sca` points the alias `sca-jump` at the one for the user's level (`sca/config.py:patch_jump_aliases`).
+-   **Host Aliasing**: Multiple aliases per host for different connection modes (`*_my`, `*_local`, `*_remote`, `*_org`, `*_mux`, `*_direct`, `*_jump`, `*_nojump`, `*_proxy`, `*_noproxy`).
 -   **Environment Variable Passing**: Uses `SCA_*` environment variables for configuration state.
 
 ## Key Components & File Structure
 
 ### Core Scripts
--   **`sca`** (SSH Central Agent): Python entry point. It sets up the environment, starts `sshagentmux.py`, and manages the SSH subshell.
+-   **`sca`** (SSH Central Agent): Python entry point (package `sca/`). It sets up the environment, starts the embedded multiplexer (`sca/agentmux.py`), and runs ssh or the subshell.
 -   **`sca.sh`**: Legacy bash entry point generated from templates for compatibility.
--   **`sshagentmux.py`**: The core logic for the agent multiplexer. It implements the SSH agent protocol to forward signing requests to the appropriate upstream agent.
--   **`functions.sh`** - Shell functions for host management (list, find, add, connect).
--   **`addhost`** - Script to add new hosts to the configuration.
+-   **`sshagentmux.py`**: Standalone twin of `sca/agentmux.py`. Used by `sca.sh` and, in server mode (`--listen`), on the key server and the vTPM backend. It implements the SSH agent protocol to forward signing requests to the appropriate upstream agent.
+-   **`functions.sh`** - Legacy bash implementation behind `sca.sh`; kept in user-visible parity with `sca/`.
+-   **`addhost`** - Script that appends a host entry to a file in `hosts/` (used by `sca --add`).
 
 ### Configuration Management
 -   **`sca/install.py`**: Installer (`python3 -m sca.install [--check] [--diff]`): renders templates via `sca/template.py` with variables from `sca/localvars.py`, updates rc files, bindir links and `~/.ssh/config` includes.
@@ -33,7 +35,7 @@ The system relies on three main pillars:
 -   **`config_single`**: **Generated** SSH config with Host blocks (sca-key, jump levels, wildcard suffix patterns). Loaded first via `~/.ssh/config`. **Do not edit directly.**
 -   **`config_match`**: **Generated** SSH config with Match blocks (common settings for tagged hosts). Loaded last via `~/.ssh/config`. **Do not edit directly.**
 -   **`hosts/`**: Directory containing individual host configuration files (plain `ssh_config`, private, gitignored). Loaded between `config_single` and `config_match`.
--   **`localvars.yml`**: Local variable overrides for Ansible deployment.
+-   **`localvars.yml`**: Local settings read by the installer (key server, username, paths); gitignored. Example: `localvars-example.yml`.
 -   **`templates/`**: Jinja2 templates (`config_single.j2`, `config_match.j2`, `sca.sh.j2`, `sca.py.j2`, etc.) used to generate the final files.
 
 #### SSH Config Load Order in `~/.ssh/config`
@@ -47,7 +49,7 @@ Internal SCA connections (sca-key, agent forwarding) use `-F config_single` dire
 ## Development & Usage Guidelines
 
 ### The `sca` Script (SSH Central Agent)
-This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_SOCK` pointing to the multiplexer.
+This is the primary tool for interaction. It runs ssh (or a subshell with `-s`) with the multiplexed agent.
 
 > [!WARNING]
 > The Python entrypoint `sca` is generated from `templates/sca.py.j2` and the bash entrypoint `sca.sh` is generated from `templates/sca.sh.j2`. **Do not edit generated scripts directly.** Make changes in the templates and regenerate.
@@ -94,7 +96,6 @@ This is the primary tool for interaction. It creates a subshell with `SSH_AUTH_S
 # (takes effect when the multiplexer starts; no short form, -v is --version)
 ./sca --wait --verbose
 
-# Multiplexer is Python only (sshagentmux.py)
 ```
 
 **Note**: The system automatically multiplexes temporary agents (created from identity files) with the remote agent when both are available. This ensures that both local and remote keys are available through the multiplexed socket.
@@ -143,7 +144,7 @@ the private key of the certified key (from the agent or the file). Server side:
 ## Environment Variables
 Key environment variables used throughout the system:
 -   `SCA_SUBSHELL`: Indicates running in sca subshell (e.g., `SCA-KEY`).
--   `SCA_LEVEL`: The current user's security level (0-3).
+-   `SCA_LEVEL`: The current user's security level (1-3).
 -   `SCA_USER`: Remote username.
 -   `SCA_JUMPHOST`: Current jump host.
 -   `LOCAL_SSH_AUTH_SOCK`: Original SSH agent socket.
@@ -155,22 +156,22 @@ Key environment variables used throughout the system:
 
 ### Security Considerations
 -   **Never log or expose SSH agent sockets or key material.**
--   User level permissions are enforced at the jump host level.
--   All connections route through controlled jump hosts.
+-   Levels are enforced on the key server (Unix group `level-N` on the agent socket) and on the jump hosts (certificate principals).
+-   Hosts that are not directly reachable are reached through the jump host of the user's level.
 
 ### Debugging
 -   **Verbose Output**: Use `./sca --debug` or `./sca -d` to see script execution flow.
 -   **Agent Status**: Check `ssh-add -l` inside the subshell to see available keys.
 -   **Socket Check**: Monitor socket files in `~/.ssh/scadev-*`.
--   **Multiplexer Logs**: `sshagentmux.py` logs to stderr. Check for "SSH_AGENT_ERROR" or signing failures.
+-   **Multiplexer Logs**: the multiplexer logs to stderr. Check for "SSH_AGENT_ERROR" or signing failures; `--verbose` logs every sign request.
 -   **SSH Config Test**: `ssh -G <hostname>` (uses `~/.ssh/config` which includes all SCA config files)
 -   **Identity File Detection**: If no local agent is found, the script automatically looks for identity files. It checks:
     1. The key specified in `my_ssh_key` from the SSH config (if set in `localvars.yml`)
     2. Standard locations: `~/.ssh/id_ed25519`, `~/.ssh/id_rsa`, `~/.ssh/id_ecdsa`
 
-## Deep Dive: sshagentmux.py
+## Deep Dive: the multiplexer
 
-The `sshagentmux.py` script is the heart of the multi-agent capability. It acts as a transparent proxy that sits between the SSH client and two upstream agents.
+The multiplexer (`sca/agentmux.py` and its twin `sshagentmux.py`) is the heart of the multi-agent capability. It acts as a transparent proxy that sits between the SSH client and two upstream agents.
 
 ### Core Logic
 1.  **Initialization**:
@@ -198,188 +199,9 @@ The `sshagentmux.py` script is the heart of the multi-agent capability. It acts 
     *   Look for `SSH: Found ... key` to see key discovery.
     *   Look for `SSH: Sign: ...` to see authentication attempts.
 
-## Using ssh-agent-mux (Rust)
+## External multiplexers
 
-**Note**: Rust multiplexer support is currently only available in the legacy bash version (`sca.sh`). The Python version (`sca`) only supports the built-in Python multiplexer.
-
-The legacy bash `sca.sh` script supports using `ssh-agent-mux` (a Rust-based alternative) instead of the built-in Python multiplexer. This is recommended for better performance and stability.
-
-`ssh-agent-mux` combines multiple SSH agents' keys into a single agent, allowing you to use keys from different sources (like 1Password, YubiKey, or standard ssh-agent) simultaneously.
-
-### Installation
-
-**Option 1: From crates.io (recommended)**
-```bash
-cargo install ssh-agent-mux
-```
-
-**Option 2: Binary releases**
-Download from [GitHub releases](https://github.com/overhacked/ssh-agent-mux/releases)
-
-**Option 3: Build from source**
-```bash
-git clone https://github.com/overhacked/ssh-agent-mux.git
-cd ssh-agent-mux/
-cargo build --release
-# Binary will be at target/release/ssh-agent-mux
-```
-
-### Configuration
-
-Create `~/.config/ssh-agent-mux/ssh-agent-mux.toml`:
-
-```toml
-# Socket paths of upstream SSH agents to combine keys from
-# The order affects which key is tried first for authentication
-agent_sock_paths = [
-    # Your local SSH agent (check with: echo $SSH_AUTH_SOCK)
-    "~/.ssh/agent.sock",  # Replace with your actual local agent path
-    # The remote agent from ssh-secure-gateway
-    "~/.ssh/scadev-agent.sock",
-]
-
-# ssh-agent-mux's own socket path (default: ~/.ssh/ssh-agent-mux.sock)
-# Your SSH client will connect to this socket
-listen_path = "~/.ssh/ssh-agent-mux.sock"
-
-# Log level: error, warn, info, or debug
-log_level = "warn"
-```
-
-**Important**: 
-- Use absolute paths or `~` for home directory
-- The order of `agent_sock_paths` determines which keys are tried first
-- Replace the first agent path with your actual local agent socket (find it with `echo $SSH_AUTH_SOCK`)
-
-### Running the Service
-
-**macOS:**
-```bash
-# Install and start the service (auto-starts on installation)
-ssh-agent-mux --install-service
-```
-
-**Linux (systemd):**
-```bash
-# Install the service
-ssh-agent-mux --install-service
-
-# Enable and start the service
-systemctl --user enable --now ssh-agent-mux.service
-# OR
-ssh-agent-mux --restart-service
-```
-
-### Usage in sca
-
-**Note**: The Python version of `sca` currently only supports the built-in Python multiplexer (`sshagentmux.py`). Rust multiplexer support (`ssh-agent-mux`) is not yet implemented in the Python port.
-
-The Python implementation always uses the embedded Python multiplexer. If you need Rust multiplexer support, use the legacy bash version (`sca.sh`).
-
-### Verifying Setup
-
-Check that ssh-agent-mux is running:
-```bash
-# Check if the process is running
-pgrep -x ssh-agent-mux
-
-# List keys available through ssh-agent-mux
-SSH_AUTH_SOCK=~/.ssh/ssh-agent-mux.sock ssh-add -l
-```
-
-### Configuring Logging (macOS)
-
-By default, `ssh-agent-mux` on macOS logs to the system log. To enable file-based logging for easier access, edit the launchd plist file:
-
-**Edit `~/Library/LaunchAgents/net.ross-williams.ssh-agent-mux.plist`** and add these keys inside the `<dict>` section:
-
-```xml
-<key>StandardOutPath</key>
-<string>/Users/YOUR_USERNAME/Library/Logs/ssh-agent-mux.log</string>
-<key>StandardErrorPath</key>
-<string>/Users/YOUR_USERNAME/Library/Logs/ssh-agent-mux.err.log</string>
-```
-
-Replace `YOUR_USERNAME` with your actual username, or use `$HOME`:
-
-```bash
-# Quick way to add logging to the plist
-PLIST=~/Library/LaunchAgents/net.ross-williams.ssh-agent-mux.plist
-if [ -f "$PLIST" ]; then
-    # Backup first
-    cp "$PLIST" "$PLIST.bak"
-    
-    # Add logging paths (insert before closing </dict>)
-    sed -i '' '/<\/dict>/i\
-    <key>StandardOutPath</key>\
-    <string>'"$HOME"'/Library/Logs/ssh-agent-mux.log</string>\
-    <key>StandardErrorPath</key>\
-    <string>'"$HOME"'/Library/Logs/ssh-agent-mux.err.log</string>
-    ' "$PLIST"
-    
-    # Restart the service
-    launchctl kickstart -k gui/$(id -u)/net.ross-williams.ssh-agent-mux
-fi
-```
-
-After adding these keys, you can easily view logs with:
-```bash
-tail -f ~/Library/Logs/ssh-agent-mux.log
-tail -f ~/Library/Logs/ssh-agent-mux.err.log
-```
-
-### Debugging
-
-**View logs:**
-
-**macOS (launchd):**
-```bash
-# Check service status
-launchctl list | grep ssh-agent-mux
-
-# View logs (stdout/stderr go to system log)
-log stream --predicate 'process == "ssh-agent-mux"' --level debug
-
-# Or view recent logs
-log show --predicate 'process == "ssh-agent-mux"' --last 1h
-
-# Alternative: if running manually, logs go to stderr
-# You can redirect to a file when starting:
-# ssh-agent-mux 2>> ~/.config/ssh-agent-mux/ssh-agent-mux.log
-```
-
-**Linux (systemd):**
-```bash
-# Check service status
-systemctl --user status ssh-agent-mux
-
-# View logs
-journalctl --user -u ssh-agent-mux
-
-# Follow logs in real-time
-journalctl --user -u ssh-agent-mux -f
-
-# View logs with more detail
-journalctl --user -u ssh-agent-mux -n 100
-```
-
-**Increase log verbosity:**
-
-Edit `~/.config/ssh-agent-mux/ssh-agent-mux.toml` and set:
-```toml
-log_level = "debug"
-```
-
-Then restart the service:
-```bash
-# macOS
-launchctl kickstart -k gui/$(id -u)/net.ross-williams.ssh-agent-mux
-
-# Linux
-systemctl --user restart ssh-agent-mux
-```
-
-**Common issues:**
-- If keys aren't showing up, verify all `agent_sock_paths` are correct and accessible
-- Ensure `~/.ssh/scadev-agent.sock` exists when `sca` is running
-- Check that your local agent socket path is correct (it may change on macOS)
+`sca` (Python) supports only the built-in multiplexer. The legacy `sca.sh` still accepts
+`--mux=rust` and then uses [ssh-agent-mux](https://github.com/overhacked/ssh-agent-mux)
+(`setup_rust_multiplexer` in `functions.sh`). That path is not maintained and is not in the
+help text; do not extend it.
