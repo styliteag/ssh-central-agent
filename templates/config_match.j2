@@ -27,6 +27,9 @@ Match tagged sca-host
 	# Common Settings for All hosts tagged with "sca-host"
     KbdInteractiveAuthentication no
     TCPKeepAlive yes
+    # Default user for host entries without a "user" line: the key server username.
+    # An entry's own "user" wins (hosts/* is read first).
+    User {{ remote_username }}
     # Per-user herdr-core (hc) session on shared accounts; server needs "AcceptEnv HC_SESSION"
     SetEnv HC_SESSION={{ remote_username }}
 	#IdentityAgent {{ sca_auth_sock }}

@@ -117,22 +117,6 @@ Host sca-jmp-level0 jmp0 jmp-level0 jump-level0 L0-sca-magic-jump
 	SendEnv SCA_LEVEL SCA_NOLEVEL
 	SetEnv SCA_LOCALUSER={{ remote_username }}
 
-Host mydev sca-mydev sca-mydev_my sca-mydev_local sca-mydev_direct sca-mydev_sca sca-mydev_mux
-	Tag sca-host
-	user {{ remote_username }}
-    hostname 10.50.6.1
-    port 22
-    # mydev needs to use the Forwarded key for gitlab
-    ForwardAgent yes
-
-Host mydev40 sca-mydev40 sca-mydev40_my sca-mydev40_local sca-mydev40_direct sca-mydev40_sca sca-mydev40_mux
-	Tag sca-host
-	user {{ remote_username }}
-    hostname 10.40.6.1
-    port 22
-    # mydev needs to use the Forwarded key for gitlab
-    ForwardAgent yes
-
 
 
 # There is nothing special about the "_" it just a suffix we use as alias to trigger rules
@@ -200,6 +184,8 @@ Match tagged sca-host
 	# Common Settings for All hosts tagged with "sca-host"
     KbdInteractiveAuthentication no
     TCPKeepAlive yes
+    # Default user for host entries without a "user" line: the key server username.
+    User {{ remote_username }}
 	#IdentityAgent {{ sca_auth_sock }}
 	#ForwardAgent {{ sca_auth_sock }}
 	IdentityAgent {{ mux_auth_sock }}
