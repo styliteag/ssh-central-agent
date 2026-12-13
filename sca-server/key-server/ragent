@@ -4,13 +4,23 @@
 # The command word "ragent" is a wire contract: the client matches " ragent " in its process cleanup.
 
 RLOG=/var/log/ragent.log
-INFO=$*
 MYPID=$$
+
+# Text from the client (the command arguments and SCA_* variables) goes into the auth log. Keep
+# only harmless characters, so a client cannot add fields (":"), lines or control characters.
+clean()
+{
+	printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9,._@/+=-' | cut -c1-200
+}
+INFO=$(clean "$*")
+LEVEL=$(clean "$SCA_LEVEL")
+NOLEVEL=$(clean "$SCA_NOLEVEL")
 
 log()
 {
-	logger -p auth.info -i --id "ragent-$MYPID" "$1"
-	echo "$1" >> "$RLOG"
+	logger -p auth.info -i --id "ragent-$MYPID" -- "$1"
+	# The file is optional: it exists only where the admin created it writable for the users.
+	if [ -f "$RLOG" ] && [ -w "$RLOG" ]; then echo "$1" >> "$RLOG"; fi
 }
 
 cleanup()
@@ -26,7 +36,7 @@ SSHPORT=$(echo "$SSH_CONNECTION" | cut -d " " -f4)
 
 log "$LOGNAME:$MYPID:$INFO:$SSHPORT:$SSHIP:::::start"
 log "$LOGNAME:$MYPID:$INFO:$SSH_AUTH_SOCK:$SSH_CLIENT:$SSH_CONNECTION:$SSH_TTY:::info"
-log "$LOGNAME:$MYPID:$INFO:$SCA_LEVEL:$SCA_NOLEVEL::::::info2"
+log "$LOGNAME:$MYPID:$INFO:$LEVEL:$NOLEVEL::::::info2"
 
 echo "$*"
 shopt -s huponexit

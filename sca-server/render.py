@@ -19,6 +19,37 @@ HERE = Path(__file__).resolve().parent
 SOURCES = ("key-server", "vtpm-backend")
 PLACEHOLDER = re.compile(r"@([A-Z][A-Z0-9_]*)@")
 
+# The values are pasted into unit files, sshd configuration, authorized_keys options and shell
+# scripts, so each must have the form its place expects. Per-level names (NAME_L<level>) use the
+# rule of NAME. A name without a rule may only hold harmless characters.
+_NAME = r"[a-z_][a-z0-9_-]{0,30}"
+_HOST = r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[0-9A-Fa-f:.]{2,45}"
+_PATH = r"/[A-Za-z0-9._/+-]+"
+_PORT = r"[1-9][0-9]{0,4}"
+RULES = {
+    "SCA_LEVELS": r"[0-9]+( [0-9]+)*",
+    "SCA_LEVEL_GROUP_PREFIX": _NAME,
+    "SCA_MUX_USER_PREFIX": _NAME,
+    "SCA_MUX_ORDER": r"[a-z]+( [a-z]+)*",
+    "SCA_VTPM_HOST": _HOST,
+    "SCA_VTPM_PORT": _PORT,
+    "SCA_VTPM_KNOWN_HOSTS": _PATH,
+    "SCA_KEY_SERVER_ADDR": r"[0-9A-Fa-f:./,*?!]+",  # from= pattern list: addresses, CIDR, wildcards
+    "SCA_VTPM_USER_PREFIX": _NAME,
+    "SCA_VTPM_GROUP_PREFIX": _NAME,
+    "SCA_PKCS11_MODULE": _PATH,
+    "SCA_TPM_PRIMARY_HANDLE": r"0x[0-9A-Fa-f]{1,8}",
+    "SCA_CA_USER": _NAME,
+    "SCA_JUMP_HOST": _HOST,
+    "SCA_JUMP_PORT": _PORT,
+}
+DEFAULT_RULE = r"[A-Za-z0-9 ._:/,@+=-]*"
+
+
+def check_value(key: str, value: str) -> bool:
+    rule = RULES.get(key) or RULES.get(re.sub(r"_L[0-9]+$", "", key)) or DEFAULT_RULE
+    return re.fullmatch(rule, value) is not None
+
 
 def read_config(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
@@ -33,6 +64,8 @@ def read_config(path: Path) -> dict[str, str]:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+        if not check_value(key, value):
+            raise ValueError(f"{path}:{number}: {key}: value not allowed here: {value!r}")
         values[key] = value
     return values
 

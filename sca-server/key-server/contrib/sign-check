@@ -21,6 +21,10 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+# The values below become a socket path, an ssh destination and part of a remote command.
+case "$LEVELS" in ""|*[!0-9\ ]*) echo "--levels: level numbers expected, e.g. \"1 2 3\"" >&2; exit 2 ;; esac
+case "$CA_USER" in ""|[!a-z_]*|*[!a-z0-9_-]*) echo "--ca-user: account name expected" >&2; exit 2 ;; esac
+case "$CA_HOST" in -*|*[!A-Za-z0-9._@:-]*) echo "--ca-host: ssh alias or host name expected" >&2; exit 2 ;; esac
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 echo "sign-check $(date -Is)" > "$D/data"
 rc=0
@@ -40,7 +44,7 @@ for n in $LEVELS; do
   done < "$D/keys"
 done
 if [ -n "$CA_HOST" ]; then
-  r=$(ssh -o BatchMode=yes -o LogLevel=ERROR "$CA_HOST" "CA_USER='$CA_USER' bash -s" <<'REMOTE'
+  r=$(ssh -o BatchMode=yes -o LogLevel=ERROR -- "$CA_HOST" "CA_USER='$CA_USER' bash -s" <<'REMOTE'
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT; chmod 755 "$D"; echo x > "$D/data"; chmod 644 "$D/data"
 S=/run/sca-ca-agent/agent.sock
 runuser -u "$CA_USER" -- env SSH_AUTH_SOCK=$S ssh-add -L 2>/dev/null | head -1 | cut -d' ' -f1,2 > "$D/ca.pub"

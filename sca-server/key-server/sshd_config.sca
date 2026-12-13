@@ -1,6 +1,8 @@
 # Key server sshd settings the sca client relies on (merge into /etc/ssh/sshd_config).
-# Clients send SCA_LEVEL / SCA_NOLEVEL (only SCA_*; STY_* is no longer used).
-AcceptEnv LANG LC_* SCA_*
+# Clients send SCA_LEVEL and SCA_NOLEVEL (read by bash.bashrc.sca) and SCA_LOCALUSER.
+# List the names: a wildcard (SCA_*) would also let a client set SCA_MANAGE_CONFIG and
+# SCA_STATUS_CONFIG, which sca-manage and sca-status-collect read when root runs them.
+AcceptEnv LANG LC_* SCA_LEVEL SCA_NOLEVEL SCA_LOCALUSER
 # Unix-socket forwarding (ssh -L <local>:/home/<user>/yubikey-agent.sock) is refused by sshd
 # when AllowTcpForwarding is "no" or PermitOpen is "none", even with AllowStreamLocalForwarding yes.
 AllowTcpForwarding yes

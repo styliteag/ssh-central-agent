@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -25,6 +26,13 @@ import time
 import tomllib
 
 DEFAULT_CONFIG = "/etc/sca-status/status.toml"
+PATH_RE = re.compile(r"^/[A-Za-z0-9._/+@{}-]+$")
+# ssh destination (alias, host or user@host): never starts with "-", so it cannot become an option
+SSH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,252}$")
+UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}$")
+# what a probed host may report: anything else is dropped, so a host cannot stop the collector
+# or put arbitrary text on the page
+TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:+~-]{0,127}$")
 
 # Per-host probe: fixed lines, then "@@U unit state", "@@S user since", "@@L time user from type".
 PROBE = r"""
@@ -79,17 +87,23 @@ def parse_probe(out: str, service_users: tuple[str, ...]) -> dict:
     if len(lines) < 7:
         return d
     h, up, k, f, rr, ntp, la = lines[:7]
+    if not TOKEN_RE.match(h):
+        return d
     try:
         uptime = int(float(up))
     except ValueError:
         uptime = None
-    d.update({"hostname": h, "uptime_s": uptime, "kernel": k, "failed_units": [x for x in f.split(",") if x],
-              "reboot_required": rr == "yes", "ntp_synced": ntp == "yes", "load": la.split()})
+    d.update({"hostname": h, "uptime_s": uptime, "kernel": k if TOKEN_RE.match(k) else "?",
+              "failed_units": [x for x in f.split(",") if UNIT_RE.match(x)][:50],
+              "reboot_required": rr == "yes", "ntp_synced": ntp == "yes",
+              "load": [x for x in la.split() if re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,2}", x)][:3]})
     for line in lines[7:]:
         parts = line.split()
-        if line.startswith("@@U ") and len(parts) >= 3:
+        if len(parts) < 3 or not TOKEN_RE.match(parts[1]):
+            continue
+        if line.startswith("@@U ") and TOKEN_RE.match(parts[2]):
             d["units"][parts[1]] = parts[2]
-        elif line.startswith("@@S ") and len(parts) >= 3:
+        elif line.startswith("@@S "):
             try:  # "Sun 2026-12-13 01:44:46 CET" (local time)
                 since: int | None = int(time.mktime(time.strptime(" ".join(parts[3:5]), "%Y-%m-%d %H:%M:%S")))
             except (ValueError, IndexError):
@@ -98,7 +112,9 @@ def parse_probe(out: str, service_users: tuple[str, ...]) -> dict:
             e["count"] += 1
             if since and (e["since"] is None or since < e["since"]):
                 e["since"] = since
-        elif line.startswith("@@L ") and len(parts) == 5 and not parts[2].startswith(service_users):
+        elif (line.startswith("@@L ") and len(parts) == 5 and parts[1].isdigit() and len(parts[1]) <= 12
+              and TOKEN_RE.match(parts[2]) and re.fullmatch(r"[0-9A-Fa-f.:]{2,45}", parts[3])
+              and TOKEN_RE.match(parts[4]) and not parts[2].startswith(service_users)):
             d["logins"].append({"t": int(parts[1]), "user": parts[2], "from": parts[3],
                                 "auth": "certificate" if parts[4].endswith("-CERT") else "key",
                                 "keytype": parts[4].removesuffix("-CERT")})
@@ -122,7 +138,7 @@ def local_host(cfg: dict, service_users: tuple[str, ...]) -> dict:
 def remote_host(r: dict, days: int, service_users: tuple[str, ...]) -> dict:
     d = {"ssh": r["ssh"], "name": r.get("name", r["ssh"]), "role": r.get("role", ""), "reachable": False}
     t = time.monotonic()
-    rc, out = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", r["ssh"], "bash", "-s"],
+    rc, out = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "--", r["ssh"], "bash", "-s"],
                   timeout=30, stdin=probe_env(r.get("units", []), days) + PROBE)
     if rc != 0:
         return d
@@ -198,7 +214,9 @@ def sca_manage(cfg: dict) -> dict | None:
     try:
         if time.time() - os.path.getmtime(cache) < c.get("every", 300):
             with open(cache, encoding="utf-8") as f:
-                return json.load(f)
+                cached = json.load(f)
+            if isinstance(cached, dict) and isinstance(cached.get("nodes"), dict):
+                return cached
     except (OSError, ValueError):
         pass
     rc, out = run([cmd, "check", "--json"], timeout=120)
@@ -208,8 +226,9 @@ def sca_manage(cfg: dict) -> dict | None:
             real = [ch for ch in (v.get("changes", []) if isinstance(v, dict) else []) if not ch.get("info")]
             res["nodes"][node] = {"in_sync": not real, "pending": [ch.get("what", "") for ch in real],
                                   "error": v.get("error") if isinstance(v, dict) else None}
-    except ValueError:
-        res["error"] = "no JSON from sca-manage check"
+    except (ValueError, AttributeError, TypeError):
+        res["nodes"] = {}
+        res["error"] = "no usable JSON from sca-manage check"
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     write(cache, res)
     return res
@@ -223,10 +242,84 @@ def write(path: str, obj: dict) -> None:
     os.replace(tmp, path)
 
 
+def check_config(cfg: dict) -> list[str]:
+    """Errors in the config. Its values become command arguments, paths written as root and a command to run."""
+    errors: list[str] = []
+
+    def want(ok, what: str) -> None:
+        if not ok:
+            errors.append(what)
+
+    def text(v, pattern: re.Pattern | None = None, limit: int = 200) -> bool:
+        return (isinstance(v, str) and len(v) <= limit and v.isprintable()
+                and (pattern is None or bool(pattern.match(v))))
+
+    def number(v, low: int, high: int) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
+
+    def table(name: str, keys: set[str]) -> dict:
+        t = cfg.get(name, {})
+        if not isinstance(t, dict):
+            errors.append(f"[{name}] must be a table")
+            return {}
+        want(set(t) <= keys, f"[{name}]: unknown key {', '.join(sorted(set(t) - keys))}")
+        return t
+
+    def units(v) -> bool:
+        return isinstance(v, list) and len(v) <= 100 and all(text(u, UNIT_RE) for u in v)
+
+    top = {"title", "output", "local", "levels", "netbird", "broker", "sca_manage", "users", "remote", "tcp"}
+    want(set(cfg) <= top, f"unknown key {', '.join(sorted(set(cfg) - top))}")
+    want(text(cfg.get("title", "")), "title must be text")
+    want(text(cfg.get("output", "/x"), PATH_RE), "output must be an absolute path")
+    want(units(table("local", {"units"}).get("units", [])), "[local] units must be unit names")
+    t = table("levels", {"numbers", "yubikey_socket", "vtpm_socket", "mux_socket", "expected"})
+    want(isinstance(t.get("numbers", []), list) and all(number(n, 1, 99) for n in t.get("numbers", [])),
+         "[levels] numbers must be level numbers")
+    for k in ("yubikey_socket", "vtpm_socket", "mux_socket"):
+        want(t.get(k, "") == "" or (text(t[k], PATH_RE) and t[k].replace("{level}", "").count("{") == 0),
+             f"[levels] {k} must be an absolute path (with {{level}}) or empty")
+    e = t.get("expected", {})
+    want(isinstance(e, dict) and set(e) <= {"yubikey_keys", "vtpm_keys", "mux_keys"}
+         and all(number(v, 0, 99) for v in e.values()), "[levels] expected must be key counts")
+    want(isinstance(table("netbird", {"enabled"}).get("enabled", False), bool), "[netbird] enabled must be true or false")
+    t = table("broker", {"unit", "socket", "ca_backend"})
+    want(text(t.get("unit", "x"), UNIT_RE), "[broker] unit must be a unit name")
+    want(text(t.get("socket", "/x"), PATH_RE), "[broker] socket must be an absolute path")
+    b = t.get("ca_backend", {})
+    want(isinstance(b, dict) and set(b) <= {"host", "unit"} and all(text(v, TOKEN_RE) for v in b.values()),
+         "[broker] ca_backend must be { host, unit }")
+    t = table("sca_manage", {"command", "every", "cache"})
+    want("command" not in t or text(t["command"], PATH_RE), "[sca_manage] command must be an absolute path")
+    want(number(t.get("every", 300), 30, 86400), "[sca_manage] every must be 30..86400 seconds")
+    want(text(t.get("cache", "/x"), PATH_RE), "[sca_manage] cache must be an absolute path")
+    t = table("users", {"days", "service_prefixes", "exclude_hosts"})
+    want(number(t.get("days", 7), 1, 365), "[users] days must be 1..365")
+    for k in ("service_prefixes", "exclude_hosts"):
+        want(isinstance(t.get(k, []), list) and all(text(x, TOKEN_RE) for x in t.get(k, [])), f"[users] {k} must be names")
+    remote = cfg.get("remote", [])
+    want(isinstance(remote, list) and len(remote) <= 50, "[[remote]] must be a list of tables")
+    for i, r in enumerate(remote if isinstance(remote, list) else [], 1):
+        ok = isinstance(r, dict) and set(r) <= {"ssh", "name", "role", "units"}
+        want(ok and text(r.get("ssh"), SSH_RE) and text(r.get("name", "x"), TOKEN_RE) and text(r.get("role", ""))
+             and units(r.get("units", [])), f"[[remote]] {i}: ssh (alias or host), name, role, units expected")
+    tcp = cfg.get("tcp", [])
+    want(isinstance(tcp, list) and len(tcp) <= 50, "[[tcp]] must be a list of tables")
+    for i, t in enumerate(tcp if isinstance(tcp, list) else [], 1):
+        ok = isinstance(t, dict) and set(t) <= {"label", "host", "port"}
+        want(ok and text(t.get("label")) and text(t.get("host"), TOKEN_RE) and number(t.get("port"), 1, 65535),
+             f"[[tcp]] {i}: label, host and port (1..65535) expected")
+    return errors
+
+
 def main() -> int:
     path = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SCA_STATUS_CONFIG", DEFAULT_CONFIG)
     with open(path, "rb") as f:
         cfg = tomllib.load(f)
+    errors = check_config(cfg)
+    if errors:
+        print(f"sca-status-collect: {path}: " + "; ".join(errors), file=sys.stderr)
+        return 2
     t0 = time.time()
     users = cfg.get("users", {})
     service_users = tuple(users.get("service_prefixes", ["scafwd", "scamux", "sca-ca", "scaca"]))

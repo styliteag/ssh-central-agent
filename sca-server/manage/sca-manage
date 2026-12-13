@@ -340,14 +340,63 @@ class Node:
         return {"changes": self.changes, "info": info}
 
 
+def check_request(req) -> None:
+    """
+    Shape of the controller's request, so that a damaged or outdated request ends in a clear
+    error and not half-way through a run. Not a security boundary: the caller is root on this
+    node and sends this script along with the request.
+    """
+    def need(ok, what: str) -> None:
+        if not ok:
+            raise Error(f"bad request: {what}")
+
+    def strings(v, pattern=None) -> bool:
+        return isinstance(v, list) and all(isinstance(x, str) and (pattern is None or pattern.match(x)) for x in v)
+
+    need(isinstance(req, dict) and isinstance(req.get("desired"), dict) and isinstance(req.get("apply"), bool),
+         "desired and apply expected")
+    need(isinstance(req.get("expect_hostname", ""), str), "expect_hostname")
+    d = req["desired"]
+    known = {"shell", "packages", "users", "absent_users", "groups", "files", "exclusive_dirs", "hooks"}
+    need(set(d) <= known, f"unknown key {', '.join(sorted(set(d) - known))}")
+    need(isinstance(d.get("shell", "/"), str) and PATH_RE.match(d.get("shell", "/")), "shell")
+    need(strings(d.get("packages", []), re.compile(r"^[a-z0-9][a-z0-9+.-]+$")), "packages")
+    users = d.get("users", {})
+    need(isinstance(users, dict) and strings(list(users), NAME_RE), "users")
+    for u in users.values():
+        need(isinstance(u, dict) and isinstance(u.get("fullname", ""), str) and strings(u.get("keys", []), KEY_RE),
+             "user entry")
+    need(strings(d.get("absent_users", []), NAME_RE), "absent_users")
+    groups = d.get("groups", {})
+    need(isinstance(groups, dict) and strings(list(groups), NAME_RE)
+         and all(strings(m, NAME_RE) for m in groups.values()), "groups")
+    need(isinstance(d.get("files", []), list), "files")
+    for f in d.get("files", []):
+        need(isinstance(f, dict) and isinstance(f.get("path"), str) and PATH_RE.match(f["path"])
+             and "/../" not in f["path"] and isinstance(f.get("content", ""), (str, type(None)))
+             and isinstance(f.get("mode", "0644"), str) and re.match(r"^0[0-7]{3}$", f.get("mode", "0644"))
+             and isinstance(f.get("owner", "root"), str) and NAME_RE.match(f.get("owner", "root")), "file entry")
+    dirs = d.get("exclusive_dirs", {})
+    need(isinstance(dirs, dict) and strings(list(dirs), PATH_RE) and all(strings(k) for k in dirs.values()),
+         "exclusive_dirs")
+    need(isinstance(d.get("hooks", []), list), "hooks")
+    for h in d.get("hooks", []):
+        need(isinstance(h, dict) and isinstance(h.get("path"), str) and PATH_RE.match(h["path"])
+             and all(isinstance(h.get(k, []), list) and all(strings(c) and c for c in h.get(k, []))
+                     for k in ("validate", "run")), "hook entry")
+
+
 def node_main(payload: str) -> int:
-    req = json.loads(base64.b64decode(payload).decode())
     try:
+        req = json.loads(base64.b64decode(payload).decode())
+        check_request(req)
         if req.get("expect_hostname") and os.uname().nodename != req["expect_hostname"]:
             raise Error(f"hostname is {os.uname().nodename}, expected {req['expect_hostname']}")
         out = Node(req["desired"], req["apply"]).run()
     except Error as e:
         out = {"error": str(e)}
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        out = {"error": f"{type(e).__name__}: {e}"}
     print(json.dumps(out))
     return 0
 
@@ -488,9 +537,20 @@ def validate(cfg: dict) -> list[str]:
     for name in cfg["groups"]:
         if not NAME_RE.match(name) or name.startswith("level-"):
             errors.append(f"group {name}: invalid name (level-N groups are implicit)")
+    if not _is_list(cfg["removed_users"], lambda x: isinstance(x, str) and NAME_RE.match(x), maximum=10000):
+        # these accounts are deleted on every node
+        return [*errors, "removed_users: must be a list of account names (a-z, 0-9, _ and -)"]
     for name, u in cfg["users"].items():
         if not NAME_RE.match(name):
             errors.append(f"user {name}: invalid name")
+        if (not isinstance(u, dict) or not _is_list(u.get("groups", []), lambda x: isinstance(x, str))
+                or not _is_list(u.get("keys", []), lambda x: isinstance(x, str))):
+            errors.append(f"user {name}: must be a table; groups and keys must be lists of strings")
+            continue
+        fullname = u.get("fullname", "")
+        if (not isinstance(fullname, str) or len(fullname) > 100
+                or any(c in ":," or not c.isprintable() for c in fullname)):
+            errors.append(f"user {name}: fullname must be plain text without ':' and ',' (at most 100 characters)")
         if not isinstance(u.get("level", 0), int) or not 0 <= u.get("level", 0) <= levels:
             errors.append(f"user {name}: level must be 0..{levels}")
         for g in u.get("groups", []):
@@ -550,6 +610,22 @@ def desired_key_server(cfg: dict) -> dict:
     }
 
 
+def read_ca_keys(path: str) -> str:
+    """
+    The user CA file that the jump hosts will trust (TrustedUserCAKeys). Every line in it is a
+    CA there, so each one must be a plain public key: no options, no certificate, nothing else.
+    """
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    keys = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not keys:
+        raise Error(f"{path}: no CA public key")
+    for k in keys:
+        if not KEY_RE.match(k) or _fp(k) == "?":
+            raise Error(f"{path}: not a public key line: {k[:40]}…")
+    return text
+
+
 def desired_jump_host(cfg: dict, name: str) -> dict:
     h, s = cfg["hosts"][name], cfg["settings"]
     allowed = set(h.get("groups", []))
@@ -564,8 +640,7 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
                        "keys": u.get("keys", []) if h.get("personal_keys", False) else []}
         files.append({"path": f"/etc/ssh/sca-principals/{user}", "content": "".join(x + "\n" for x in p)})
         keep.add(user)
-    with open(s["ca_public_key"], encoding="utf-8") as f:
-        ca = f.read()
+    ca = read_ca_keys(s["ca_public_key"])
     listen = h.get("listen", [s["jump_port"]])
     sources = h.get("sources", s["jump_sources"])
     sshd = (MANAGED_HEADER
@@ -650,11 +725,32 @@ def run_node(cfg: dict, node: str, apply: bool) -> dict:
     with open(os.path.abspath(__file__), "rb") as script:
         r = subprocess.run(cmd, stdin=script, capture_output=True, timeout=600, check=False)
     if r.returncode != 0:
-        return {"error": f"ssh failed ({r.returncode}): {r.stderr.decode(errors='replace').strip()[-300:]}"}
+        return {"error": f"ssh failed ({r.returncode}): {_clean(r.stderr.decode(errors='replace').strip()[-300:])}"}
     try:
-        return json.loads(r.stdout.decode().strip().splitlines()[-1])
+        return check_answer(json.loads(r.stdout.decode().strip().splitlines()[-1]))
     except (ValueError, IndexError):
-        return {"error": f"bad answer: {r.stdout.decode(errors='replace')[-300:]}"}
+        return {"error": f"bad answer: {_clean(r.stdout.decode(errors='replace')[-300:])}"}
+
+
+def _clean(text: str, limit: int = 600) -> str:
+    """Text from a node for the terminal and for --json: no control characters, bounded."""
+    return "".join(c if c.isprintable() or c in "\n\t" else "?" for c in text)[:limit]
+
+
+def check_answer(out) -> dict:
+    """A node's answer reduced to the fields that are used; ValueError if it has another shape."""
+    if isinstance(out, dict) and isinstance(out.get("error"), str):
+        return {"error": _clean(out["error"])}
+    changes = out.get("changes") if isinstance(out, dict) else None
+    if not isinstance(changes, list) or not all(
+            isinstance(c, dict) and isinstance(c.get("what"), str) and isinstance(c.get("detail", ""), str)
+            for c in changes):
+        raise ValueError("unexpected answer")
+    info = out.get("info") if isinstance(out.get("info"), dict) else {}
+    return {"changes": [{"what": _clean(c["what"], 300), "detail": _clean(c.get("detail", ""), 20000),
+                         **({"info": True} if c.get("info") is True else {})} for c in changes],
+            "info": {"hostname": _clean(str(info.get("hostname", "")), 64),
+                     "reboot_required": info.get("reboot_required") is True}}
 
 
 def nodes(cfg: dict, only: str | None) -> list[str]:

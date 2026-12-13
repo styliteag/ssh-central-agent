@@ -34,7 +34,7 @@ migration). The mux takes any number of upstream agents per level.
 |---|---|
 | Level query | `ssh -o SetEnv=SCA_NOLEVEL=1 sca-key groups` → the user's groups `level-1` … `level-N` |
 | Agent session | `ssh -L <local>:/home/<user>/yubikey-agent.sock -o SetEnv=SCA_LEVEL=N sca-key ragent <info>` |
-| Environment | only `SCA_LEVEL`, `SCA_NOLEVEL` (sshd `AcceptEnv … SCA_*`) |
+| Environment | only `SCA_LEVEL`, `SCA_NOLEVEL` (sshd `AcceptEnv … SCA_LEVEL SCA_NOLEVEL SCA_LOCALUSER`, no wildcard) |
 | Command word | `ragent` (the client cleans up processes matching `" ragent "`) |
 | Socket path | `/home/<user>/yubikey-agent.sock` (a symlink, the name is historic) |
 | Certificate (optional) | `ssh -o SetEnv=SCA_NOLEVEL=1 sca-key sca-cert` with public keys on stdin → one certificate line on stdout |
@@ -492,6 +492,9 @@ sca-manage apply [--host NAME] [--yes]
   Users log in with their `sca` certificate; no personal keys on jump hosts.
 - Every changed file is backed up to `/root/backup/sca-manage/<time>/` on the node; removed
   users' homes are archived there.
+- The state file is checked before anything is sent to a node (names, addresses, ports, address
+  lists, paths, unknown keys; the CA file must hold only public keys). If `sshd -t` or `nft -c`
+  rejects a new file on a node, the previous files are put back and nothing is activated.
 
 ## Operations
 

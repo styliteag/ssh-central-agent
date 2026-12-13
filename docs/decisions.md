@@ -43,10 +43,11 @@ changing one of these parts; most of the rejected alternatives look simpler at f
 - **Reason:** Review and history in git, drift check (`check`), one apply step; stdlib only, no vault on the key server. Unmanaged accounts are reported, not removed.
 - **Rejected:** Ansible playbooks with a vault (drift, extra runtime); imperative commands that change live state at once (no review, no drift check); personal keys on jump hosts (every key change touches every host).
 
-## `SCA_*` is the only environment interface between client and key server (`AcceptEnv LANG LC_* SCA_*`)
+## `SCA_*` is the only environment interface between client and key server (`AcceptEnv LANG LC_* SCA_LEVEL SCA_NOLEVEL SCA_LOCALUSER`)
 
 - **Reason:** One documented contract; nothing else from the client's environment reaches the server.
-- **Rejected:** Accepting other prefixes for compatibility.
+- **Rejected:** Accepting other prefixes for compatibility. Accepting the wildcard `SCA_*`: a client could then set
+  `SCA_MANAGE_CONFIG` or `SCA_STATUS_CONFIG`, which the server tools read when root runs them.
 
 ## Moving the key server keeps its identity (addresses, host keys, overlay peer, root's keys, UIDs)
 
