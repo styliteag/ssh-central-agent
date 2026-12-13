@@ -51,6 +51,8 @@ LOCAL_HOST = socket.gethostname()
 TITLE = ""
 KNOWN_HOSTS = []  # known_hosts files naming target host keys (same as the muxes' --known-hosts)
 SSHD = ["-t", "sshd", "-t", "sshd-session"]
+# jump hosts: also the kernel log lines of sca-manage's nftables output rule (prefix "sca-egress: ")
+REMOTE_TAGS = SSHD + ["-t", "kernel"]
 
 CURSOR_RE = re.compile(r"[A-Za-z0-9=;]{10,300}")
 NAME_RE = re.compile(r"[A-Za-z0-9._@-]{1,64}")
@@ -77,6 +79,7 @@ CERT_ERR_RE = re.compile(r"^(?:error: )?(Certificate invalid: .{1,80}"
 LOGOUT_RE = re.compile(r"^Disconnected from user (\S+) (\S+) port (\d+)$")
 CLOSED_RE = re.compile(r"^Connection closed by (\S+) port (\d+)$")  # end of a session (no [preauth])
 RELAY_RE = re.compile(r"^(\S+):(\d+) \[[^\]]+\] (\S+) (\S+)/(\S+) \S+ \S+ (\S+) .* bsrc=(\S+):(\S+)$")
+EGRESS_RE = re.compile(r"^sca-egress: .*? SRC=(\S+) DST=(\S+) .*?PROTO=(\S+)(?: SPT=\d+ DPT=(\d+))?.*? UID=(\d+)")
 RAGENT_RE = re.compile(r"^ragent-(\d+) ([a-z0-9_-]{1,32}):\d+:([^:]*):(\d+):(\S*?):.*:start$")
 
 
@@ -89,13 +92,16 @@ def text(v, n=120):
     return re.sub(r"[^\x20-\x7e]", "?", str(v))[:n]
 
 
-def journal(cmd_prefix, cursor, remote=None, timeout=60):
-    """-> (entries, last cursor). cmd_prefix: journalctl args (list)."""
+def journal(cmd_prefix, cursor, remote=None, timeout=60, users=None):
+    """-> (entries, last cursor). cmd_prefix: journalctl args (list).
+    users: dict filled with {uid: name} of the (remote) host, from getent passwd."""
     args = ["journalctl", "-o", "json", "--no-pager", "--output-fields=MESSAGE,_SYSTEMD_UNIT,_COMM"] + cmd_prefix
     args += ["--after-cursor=" + cursor] if cursor else ["--since=" + BACKFILL]
     if remote:
-        args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", remote,
-                " ".join(shlex.quote(a) for a in args)]
+        cmd = " ".join(shlex.quote(a) for a in args)
+        if users is not None:
+            cmd = "getent passwd | cut -d: -f1,3 | sed 's/^/@@P /'; " + cmd
+        args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", remote, cmd]
     try:
         p = subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout, errors="replace")
     except subprocess.TimeoutExpired:
@@ -104,6 +110,11 @@ def journal(cmd_prefix, cursor, remote=None, timeout=60):
         return None, cursor
     out, last = [], cursor
     for line in p.stdout.splitlines():
+        if line.startswith("@@P ") and users is not None:
+            name, _, uid = line[4:].partition(":")
+            if NAME_RE.fullmatch(name) and uid.isdigit():
+                users[uid] = name
+            continue
         try:
             e = json.loads(line)
         except ValueError:
@@ -125,6 +136,19 @@ def journal(cmd_prefix, cursor, remote=None, timeout=60):
 def base(t, host, typ):
     return {"ts": datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="milliseconds"),
             "t": round(t, 3), "host": host, "type": typ}
+
+
+def parse_egress(t, host, msg, users):
+    m = EGRESS_RE.match(msg)
+    if not m:
+        return None
+    src, dst, proto, dport, uid = m.groups()
+    e = base(t, host, "egress")
+    e.update({"user": users.get(uid, "uid " + uid), "uid": int(uid), "from": clean(src, IP_RE),
+              "to": clean(dst, IP_RE), "proto": clean(proto, TYPE_RE)})
+    if dport:
+        e["to_port"] = int(dport)
+    return e
 
 
 def parse_sshd(t, host, msg, counters, open_ports):
@@ -269,10 +293,14 @@ def collect():
 
     for alias, name, _lvl in REMOTE:
         key = "remote:" + alias
-        ent, state[key] = journal(SSHD, state.get(key), remote=alias)
+        users = {}
+        ent, state[key] = journal(REMOTE_TAGS, state.get(key), remote=alias, users=users)
         status[name] = ent is not None
         for t, _u, _c, msg in ent or []:
-            e = parse_sshd(t, name, msg, counters, open_all.setdefault(name, {}))
+            if msg.startswith("sca-egress: "):
+                e = parse_egress(t, name, msg, users)
+            else:
+                e = parse_sshd(t, name, msg, counters, open_all.setdefault(name, {}))
             if e:
                 events.append(e)
 
@@ -313,7 +341,7 @@ RANGES = [("10m", 600, 30, 0), ("1h", 3600, 60, 0), ("1d", 86400, 900, 0), ("7d"
 
 
 def host_names():
-    """{SHA256 fingerprint: first host name} from the known_hosts files (plain names only)."""
+    """{SHA256 fingerprint or address: first host name} from the known_hosts files (plain names only)."""
     names = {}
     for path in KNOWN_HOSTS:
         try:
@@ -330,8 +358,12 @@ def host_names():
             except ValueError:
                 continue
             fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
-            name = re.sub(r"^\[(.+)\]:(\d+)$", r"\1:\2", fields[0].split(",")[0])
-            names.setdefault(fp, clean(name, HOSTNAME_RE, 100))
+            all_names = [re.sub(r"^\[(.+)\]:(\d+)$", r"\1", n) for n in fields[0].split(",")]
+            name = clean(re.sub(r"^\[(.+)\]:(\d+)$", r"\1:\2", fields[0].split(",")[0]), HOSTNAME_RE, 100)
+            names.setdefault(fp, name)
+            for n in all_names[1:]:
+                if IP_RE.fullmatch(n) and any(c in n for c in ".:"):
+                    names.setdefault("ip:" + n, name)
     return names
 
 
@@ -342,6 +374,8 @@ def prepare(ev):
     for e in ev:
         if e.get("target_key") in names:
             e["target"] = names[e["target_key"]]
+        elif e["type"] == "egress" and "ip:" + e.get("to", "") in names:
+            e["to_name"] = names["ip:" + e["to"]]
     # jump-host logins arrive from the relay; the relay line with the same backend port names the client
     relay = {}
     for e in ev:
@@ -411,6 +445,10 @@ def build(ev, now, length, step, status, counters, name):
             pu = user_entry(u)
             pu["logins"] += 1
             pu["last_login"] = e["t"]
+        elif e["type"] == "egress":
+            bucket("egress", u)
+            pu = user_entry(u)
+            pu["egress"] = pu.get("egress", 0) + 1
         elif e["type"] == "login_failed":
             bucket("failed", e["host"])
             src = e.get("client") or e.get("from") or "?"
@@ -433,9 +471,10 @@ def build(ev, now, length, step, status, counters, name):
         "per_user": per_user, "series": series,
         "signs": last("sign", 300), "logins": last("login", 300),
         "agent_sessions": last("agent_session", 100), "cert_errors": last("cert_error", 50),
-        "failed": failed[:100], "relay": last("relay", 100),
+        "failed": failed[:100], "relay": last("relay", 100), "egress": last("egress", 300),
         "counts": {k: sum(1 for e in ev if e["type"] == k)
-                   for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error")},
+                   for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error",
+                             "egress")},
     }
 
 

@@ -669,6 +669,12 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
            f"    ip saddr {{ {', '.join(sources)} }} tcp dport {{ {', '.join(str(p) for p in listen)} }} accept\n"
            "  }\n"
            "  chain forward {\n    type filter hook forward priority 0; policy drop;\n  }\n"
+           # Every new connection a user's session opens (ProxyJump/-W targets, onward ssh) goes to
+           # the kernel log with the socket owner's UID; sca-activity-collect turns it into events.
+           "  chain output {\n"
+           "    type filter hook output priority 0; policy accept;\n"
+           "    ct state new meta skuid 1000-60000 log prefix \"sca-egress: \" level info flags skuid\n"
+           "  }\n"
            "}\n")
     files += [
         {"path": "/etc/ssh/sca-user-ca.pub", "content": ca},
