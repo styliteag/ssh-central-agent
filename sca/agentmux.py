@@ -916,7 +916,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
             LOG.warning("SSH sign failed for %s key from %s agent",
                         key_info.get("key_type", "unknown"), agent.label)
         if success:
-            self.server.mark_sign(agent)
+            self.server.mark_sign(agent, hex_blob)
         return response
 
     def _sign_context(self, data: bytes) -> str:
@@ -1065,21 +1065,26 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
         self.state_lock = threading.Lock()
         self.logged_keys = set()
         self.last_summary = None
-        # Short mark per agent (e.g. "R", "L"): each sign writes mark + count to stderr
+        # Short mark per agent (e.g. "R", "L"): each sign writes mark + key number to stderr
         self.sign_marks = {agent: mark for agent, mark in zip(self._agents, sign_marks or ())
                            if mark}
+        # (mark, key blob) -> number: the same key keeps its number (L1 L1 L2 L1)
+        self.sign_key_numbers: dict[tuple[str, str], int] = {}
         self.sign_counts: dict[str, int] = {}
 
-    def mark_sign(self, agent: "UpstreamSocketThread") -> None:
-        """Write the next mark of the agent (R1, L1, R2, ...) to stderr, no newline."""
+    def mark_sign(self, agent: "UpstreamSocketThread", hex_blob: str) -> None:
+        """Write the mark of agent and key (R1, L1, R2, ...) to stderr, no newline."""
         mark = self.sign_marks.get(agent)
         if not mark:
             return
         with self.state_lock:
-            count = self.sign_counts.get(mark, 0) + 1
-            self.sign_counts[mark] = count
+            number = self.sign_key_numbers.get((mark, hex_blob))
+            if number is None:
+                number = self.sign_counts.get(mark, 0) + 1
+                self.sign_counts[mark] = number
+                self.sign_key_numbers[(mark, hex_blob)] = number
         try:
-            sys.stderr.write(f"{mark}{count}")
+            sys.stderr.write(f"{mark}{number}")
             sys.stderr.flush()
         except (OSError, ValueError):
             pass

@@ -78,7 +78,7 @@ This is the primary tool for interaction. It runs ssh (or a subshell with `-s`) 
 ./sca --find <hostname>
 
 # Start and wait for connection (useful for background agents); prints a dot
-# per check and R1, R2, ... / L1, ... per signature from the remote / local agent
+# per check and per signature R1, R2, ... / L1, ... (one number per key of the remote / local agent)
 ./sca --wait
 
 # Same, but never give up: a failed setup or restart waits (5s, doubling to
