@@ -463,7 +463,7 @@ class BaseAgentRequestHandler(socketserver.BaseRequestHandler):
                 if len(key_blob) >= 4 + key_type_len:
                     key_type = key_blob[4:4+key_type_len].decode('ascii')
                     key_info["key_type"] = key_type
-        except:
+        except Exception:
             pass
         
         # Simple comment parsing
@@ -474,7 +474,7 @@ class BaseAgentRequestHandler(socketserver.BaseRequestHandler):
                 else:
                     comment_str = str(key_comment)
                 key_info["comment"] = comment_str
-            except:
+            except Exception:
                 key_info["comment"] = ""
         
         return key_info
