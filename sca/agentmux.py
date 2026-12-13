@@ -681,6 +681,80 @@ def daemonize(target=None, pidfile=None, stdin='/dev/null', stdout='/dev/null',
     target(*args, **kwargs)
 
 
+# Public key fields in a certificate blob, between the nonce and the serial
+CERT_SUFFIX = "-cert-v01@openssh.com"
+CERT_KEY_FIELDS = {
+    "ssh-rsa": 2, "ssh-dss": 4, "ssh-ed25519": 1,
+    "ecdsa-sha2-nistp256": 2, "ecdsa-sha2-nistp384": 2, "ecdsa-sha2-nistp521": 2,
+    "sk-ssh-ed25519@openssh.com": 2, "sk-ecdsa-sha2-nistp256@openssh.com": 3,
+}
+SSH_MSG_USERAUTH_REQUEST = 50
+
+
+def _ssh_string(buf: bytes, offset: int) -> tuple[bytes, int]:
+    """Read one SSH string at offset; returns it and the offset behind it."""
+    if offset < 0 or offset + 4 > len(buf):
+        raise ValueError("truncated")
+    end = offset + 4 + struct.unpack_from('> I', buf, offset)[0]
+    if end > len(buf):
+        raise ValueError("truncated")
+    return bytes(buf[offset + 4:end]), end
+
+
+def _printable(raw: bytes | str, limit: int = 200) -> str:
+    """Text from a client for the log: one line, no control characters."""
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else raw
+    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+
+
+def _certificate_key_id(blob: bytes) -> str:
+    """Key ID of an OpenSSH certificate blob, '' when it cannot be read."""
+    try:
+        key_type, offset = _ssh_string(blob, 0)
+        name = key_type.decode('ascii', 'replace')
+        fields = CERT_KEY_FIELDS.get(name.removesuffix(CERT_SUFFIX))
+        if not name.endswith(CERT_SUFFIX) or fields is None:
+            return ""
+        for _ in range(1 + fields):  # nonce, then the public key
+            _, offset = _ssh_string(blob, offset)
+        key_id, _ = _ssh_string(blob, offset + 12)  # behind serial and type
+    except ValueError:
+        return ""
+    return _printable(key_id)
+
+
+def describe_sign_data(data: bytes) -> str:
+    """
+    What a sign request is for, read from the data to be signed: a login
+    (user, certificate if one is used) or an ssh-keygen signature.
+    Returns '' for anything else.
+    """
+    if data.startswith(b"SSHSIG"):
+        try:
+            namespace, _ = _ssh_string(data, 6)
+        except ValueError:
+            return "signature"
+        return 'signature, namespace "{}"'.format(_printable(namespace))
+    try:
+        _session_id, offset = _ssh_string(data, 0)
+        if data[offset] != SSH_MSG_USERAUTH_REQUEST:
+            return ""
+        user, offset = _ssh_string(data, offset + 1)
+        _service, offset = _ssh_string(data, offset)
+        method, offset = _ssh_string(data, offset)
+        algorithm, offset = _ssh_string(data, offset + 1)  # behind the signature flag
+        public_key, _ = _ssh_string(data, offset)
+    except (ValueError, IndexError):
+        return ""
+    if not method.startswith(b"publickey"):
+        return ""
+    text = "login as {}".format(_printable(user))
+    if algorithm.endswith(CERT_SUFFIX.encode()):
+        key_id = _certificate_key_id(public_key)
+        text += ' with certificate "{}"'.format(key_id) if key_id else " with certificate"
+    return text
+
+
 class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
     """
     Handle a single SSH agent session
@@ -690,19 +764,48 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
     def setup(self) -> None:
         self._identity_map = {}
         self._keys_cache = {}  # Cache key info for sign requests
+        self.peer_pid = 0
         self.peer = self._peer_description()
+
+    def _peer_ids(self) -> tuple[int, int] | None:
+        """(pid, uid) of the connected client where the OS tells us."""
+        try:
+            so_peercred = getattr(socket, "SO_PEERCRED", None)
+            if so_peercred is not None:
+                creds = self.request.getsockopt(socket.SOL_SOCKET, so_peercred,
+                                                self.PEERCRED_STRUCT.size)
+                pid, uid, _gid = self.PEERCRED_STRUCT.unpack(creds)
+                return pid, uid
+            if sys.platform == "darwin":
+                # SOL_LOCAL (0): LOCAL_PEERCRED (1) is a struct xucred
+                # (version, uid, groups), LOCAL_PEERPID (2) the pid
+                xucred = self.request.getsockopt(0, 0x001, 76)
+                _version, uid = struct.unpack_from('= I I', xucred)
+                return self.request.getsockopt(0, 0x002), uid
+        except (OSError, struct.error, AttributeError):
+            pass
+        return None
+
+    def _peer_command(self) -> str:
+        """Command line of the client process, '' when unknown."""
+        if not self.peer_pid:
+            return ""
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["ps", "-o", "command=", "-p", str(self.peer_pid)],
+                capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return _printable(result.stdout.strip(), 400)
 
     def _peer_description(self) -> str:
         """'user (pid N)' of the connected client where the OS tells us."""
-        so_peercred = getattr(socket, "SO_PEERCRED", None)
-        if so_peercred is None:
+        ids = self._peer_ids()
+        if ids is None:
             return ""
-        try:
-            creds = self.request.getsockopt(socket.SOL_SOCKET, so_peercred,
-                                            self.PEERCRED_STRUCT.size)
-            pid, uid, _gid = self.PEERCRED_STRUCT.unpack(creds)
-        except (OSError, struct.error):
-            return ""
+        pid, uid = ids
+        self.peer_pid = pid
         try:
             import pwd
             user = pwd.getpwuid(uid).pw_name
@@ -760,6 +863,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
         key_blob = request[offset:offset + key_blob_len]
         offset += key_blob_len
         data_len = struct.unpack_from('> I', request, offset)[0]
+        data = bytes(request[offset + 4:offset + 4 + data_len])
         offset += 4 + data_len
         flags = 0
         if offset + 4 <= len(request):
@@ -809,11 +913,23 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
         if self.server.log_signs:
             LOG.info("Sign %s: %s key%s via %s agent for %s",
                      "ok" if success else "FAILED", key_desc, user_info,
-                     agent.label, self.peer or "unknown client")
+                     agent.label, self._sign_context(data))
         elif not success:
             LOG.warning("SSH sign failed for %s key from %s agent",
                         key_info.get("key_type", "unknown"), agent.label)
         return response
+
+    def _sign_context(self, data: bytes) -> str:
+        """Who asked for a signature and what it is for, for the sign log."""
+        context = self.peer or "unknown client"
+        if self.server.log_peer_command:
+            command = self._peer_command()
+            if command:
+                context += " [{}]".format(command)
+        purpose = describe_sign_data(data)
+        if purpose:
+            context += ": " + purpose
+        return context
 
     def _merge_identities(self, request: bytearray) -> bytearray:
         """
@@ -910,6 +1026,8 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
     timeout = 3
     daemon_threads = True
     list_timeout = 5  # seconds to wait for key lists and extension replies
+    # Sign log names the command line of the client (sca --verbose, not the servers)
+    log_peer_command = False
 
     def __init__(self, listening_sock: str, *agent_socks: str,
                  labels: Sequence[str] | None = None,
@@ -1020,6 +1138,7 @@ def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
 
     server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket,
                               log_signs=log_signs)
+    server.log_peer_command = log_signs
 
     # Let parent know the socket is ready
     ready_pipeout.send(sock_path)
