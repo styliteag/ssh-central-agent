@@ -13,6 +13,8 @@ the host; see [`sca-server/README.md`](../sca-server/README.md) "Jump hosts" and
   `from="<key server address>"`.
 - Pin the host key on the key server: compare `ssh-keyscan` with the fingerprint shown on
   the VM's console, then add it to root's `known_hosts`. Never skip this check.
+- Publish the jump host's fingerprints to the users: clients meet the same host key on first
+  use under `[key server]:990N` and should compare it.
 
 ## Hand it to sca-manage
 

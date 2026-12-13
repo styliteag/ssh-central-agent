@@ -27,8 +27,8 @@ Then inside the guest: `ls -l /dev/tpmrm0`, and continue with README section 3.
 4. **A reboot or stop interrupts** the vTPM agents (the mux keeps serving the YubiKey keys)
    and certificate issuing. Plan it like a key server restart.
 
-Live migration within a cluster keeps the TPM state (tested on Proxmox VE 9 with the state
-on Ceph RBD: about 30 ms pause, agents and CA kept signing). Test it once in your
+Live migration within a cluster keeps the TPM state (tested on Proxmox VE with the state
+on shared storage: about 30 ms pause, agents and CA kept signing). Test it once in your
 environment with the live keys: sign through each level and through the CA before and after.
 
 ## Lock it down

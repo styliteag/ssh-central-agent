@@ -28,8 +28,10 @@ concrete way to build each machine.
 
 ## Trust and data flow
 
-- **Levels.** A level is a trust tier. Level N's keys open the targets of level N. A user in
-  group `level-N` (and below) gets the agents of those levels; the mux offers the YubiKey key
+- **Levels.** A level is a trust tier. Level N's keys open the targets of level N. A user
+  gets one agent: the highest level among their `level-N` groups, or a lower one chosen with
+  `SCA_LEVEL` (`bash.bashrc.sca`). So a target of level N must trust the keys of level N
+  **and of every higher level** whose users should reach it. The mux offers the YubiKey key
   and the vTPM key of the level, so a target may trust either or both.
 - **Agent forwarding only.** Private keys stay in the YubiKey or the TPM. The key server
   forwards signing requests; the mux allows sign and list only (no add, remove or lock) and

@@ -5,11 +5,26 @@ on the key server. Unit templates and the per-level config are in
 [`sca-server/README.md`](../sca-server/README.md) section 2; this page covers preparing the
 cards and attaching them.
 
+## Get yubikey-agent with -cardserial
+
+Upstream `yubikey-agent` (and distribution packages) serve whichever card they find first and
+have no `-cardserial` option, so the per-level units fail with "flag provided but not
+defined". Use the fork [styliteag/yubikey-agent](https://github.com/styliteag/yubikey-agent),
+which adds `-cardserial`, `-name`, `-pin-policy` and `-touch-policy`:
+
+```sh
+apt install golang-go libpcsclite-dev pcscd
+git clone https://github.com/styliteag/yubikey-agent.git && cd yubikey-agent
+go build -o yubikey-agent . && install -m 0755 yubikey-agent /usr/bin/yubikey-agent
+yubikey-agent -h 2>&1 | grep -q cardserial && echo ok      # must print ok
+```
+
 ## Prepare the cards (once per card, on an admin workstation or the key server)
 
 1. Use a dedicated YubiKey per level and label it on the outside (level, date). Keep a
    record of which card serves which level, outside any public repository.
-2. Generate the key on the card (one card attached at a time): `yubikey-agent -setup`, or
+2. Generate the key on the card (one card attached at a time): `yubikey-agent -setup
+   -cardserial=<serial> -touch-policy=… -pin-policy=…`, or
    `ykman piv` with an explicit PIN, PUK, management key, PIN policy and touch policy.
    Check what your tool sets for the touch policy (see "Touch" below) before you start.
    The private key cannot be exported; plan for a lost card as "replace the key on all

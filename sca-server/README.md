@@ -136,7 +136,9 @@ One YubiKey per level, each with an SSH key in its PIV slot.
 1. Attach the cards: locally by USB, or from a USB hub over the network (USB-over-IP,
    e.g. VirtualHere). Secure a network hub: firewall, authentication, no public exposure.
 2. `apt install pcscd`; install a `yubikey-agent` build that supports `-cardserial`
-   (needed to bind one agent to one card). Create the key on each card once
+   (needed to bind one agent to one card), e.g. the fork
+   [styliteag/yubikey-agent](https://github.com/styliteag/yubikey-agent); build steps and a
+   check in [`docs/recipe-yubikeys.md`](../docs/recipe-yubikeys.md). Create the key on each card once
    (`yubikey-agent -setup`, card by card).
 3. Per level, `/etc/yubikey-agent/levelN.env` (root 0600, not in git):
    ```
@@ -287,8 +289,9 @@ So the key server address must accept SSH for level N on port 990N. Two ways:
   apt install haproxy
   install -d /etc/haproxy/conf.d
   install -m 0644 out/key-server/haproxy/sca-level*.cfg /etc/haproxy/conf.d/
-  # Debian/Ubuntu: load the directory, keeping the unit's default master socket
-  echo 'EXTRAOPTS="-S /run/haproxy-master.sock -f /etc/haproxy/conf.d"' >> /etc/default/haproxy
+  # Debian/Ubuntu: in /etc/default/haproxy set (edit an existing EXTRAOPTS line, do not add a second):
+  #   EXTRAOPTS="-S /run/haproxy-master.sock -f /etc/haproxy/conf.d"
+  grep -n '^EXTRAOPTS' /etc/default/haproxy                     # exactly one line, with -f /etc/haproxy/conf.d
   haproxy -c -f /etc/haproxy/haproxy.cfg -f /etc/haproxy/conf.d && systemctl restart haproxy
   ss -tln | grep -E ':990[1-3] '
   ```

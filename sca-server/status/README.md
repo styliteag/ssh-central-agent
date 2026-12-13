@@ -37,6 +37,8 @@ systemctl start sca-status.service && cat /var/www/sca-status/status.json | head
 Remote hosts are probed as root over SSH with `BatchMode=yes`: pin their host keys in root's
 `known_hosts` (after checking the fingerprints) before adding them. The probe is read-only
 (hostname, uptime, kernel, failed units, unit states, logind sessions, sshd "Accepted" lines).
+Users meet the jump hosts' host keys under `[key server]:990N` on first use; publish the
+fingerprints you checked so they can compare.
 
 Requirements: Python 3.11+ (tomllib), `ssh-add`, `loginctl`, `journalctl`; `netbird` only if enabled.
 To check the page without a browser trust store, serve the directory on 127.0.0.1
