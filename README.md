@@ -67,6 +67,10 @@ ssh <host> ───────────────────────
 | **Jump hosts** (one per level) | SSH hop into the protected networks | [sca-server/README.md](sca-server/README.md#jump-hosts) |
 | **Targets** | the hosts you administer; they trust the level keys or the user CA | [sca-server/README.md](sca-server/README.md#targets) |
 
+Admins: [docs/architecture.md](docs/architecture.md) has the full picture (YubiKey hub,
+vTPM backend, user CA, relay to the jump hosts). The recipes in [docs/](docs/) show one
+concrete way to build each machine.
+
 Order for a new deployment:
 
 1. Admin: set up the key server (and the vTPM backend, if used).
@@ -452,6 +456,18 @@ See [AGENTS.md](AGENTS.md) for detailed documentation including:
 
 The server side (key server with YubiKeys and/or a vTPM backend, per-level agent mux,
 installation) is documented in [sca-server/README.md](sca-server/README.md).
+
+For admins, in [docs/](docs/):
+
+| Document | Content |
+|---|---|
+| [architecture.md](docs/architecture.md) | all roles, trust and data flow |
+| [recipe-key-server.md](docs/recipe-key-server.md) | building the key server |
+| [recipe-yubikeys.md](docs/recipe-yubikeys.md) | preparing the YubiKeys, USB hub |
+| [recipe-vtpm-backend.md](docs/recipe-vtpm-backend.md) | the vTPM VM and the rules for its TPM state |
+| [recipe-jump-hosts.md](docs/recipe-jump-hosts.md) | creating and replacing jump hosts |
+| [operations.md](docs/operations.md) | what each restart breaks, maintenance order, server troubleshooting |
+| [move-key-server.md](docs/move-key-server.md) | moving the key server to a new machine |
 
 ## macOS Notes
 
