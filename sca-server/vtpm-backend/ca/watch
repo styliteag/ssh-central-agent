@@ -1,0 +1,264 @@
+#!/usr/bin/python3 -I
+"""
+SCA user CA watch. Runs on the CA host next to the signer and reads the
+signer's log lines from the journal. The signer issues what the key server
+asks for (it checks only the form), so this is the second look: every issued
+certificate is compared with a list kept on the CA host.
+
+A finding is raised when a certificate is issued
+  - for an account that is not in WATCH_CONF,
+  - with a principal the account may not get,
+  - for a key that was not seen for this account before (reported once).
+
+Findings go to the journal (tag sca-ca-watch, priority alert), to
+STATE_DIR/state.json (read by the status page) and, if it exists, to the
+hook ALERT_HOOK (finding text on stdin), which can send them elsewhere.
+
+The first start takes the certificates already in the journal as the
+baseline: keys of listed accounts with allowed principals are learned, no
+findings are raised for the past.
+
+Limit: this helps against mistakes and against someone who controls only the
+broker. Someone who is root on the CA host can stop it.
+
+WATCH_CONF, one account per line:  ACCOUNT PRINCIPAL [PRINCIPAL ...]
+(the most the account may get; a certificate may hold fewer).
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import syslog
+import tempfile
+import time
+
+WATCH_CONF = "/etc/sca-ca/watch.conf"
+ALERT_HOOK = "/etc/sca-ca/watch-alert"
+STATE_DIR = os.environ.get("STATE_DIRECTORY", "/var/lib/sca-ca-watch").split(":")[0]
+SIGNER_TAG = "sca-ca-sign"
+MAX_FINDINGS = 50
+MAX_KEYS = 32  # per account
+ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+PRINCIPAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+ISSUED_RE = re.compile(
+    r"^issued: ca=(?P<ca>\S+) identity='(?P<identity>[^']*)' serial=(?P<serial>\d{1,18}) "
+    r"principals=(?P<principals>\S+) key=(?P<type>[A-Z0-9-]{1,32}) (?P<fp>SHA256:[A-Za-z0-9+/]{43}) "
+    r"validity=\S+$")
+
+quiet = False  # tests: print instead of writing to the journal
+
+
+def log(message: str, alert: bool = False) -> None:
+    if quiet:
+        print(("ALERT " if alert else "") + message, file=sys.stderr)
+    else:
+        syslog.syslog(syslog.LOG_AUTH | (syslog.LOG_ALERT if alert else syslog.LOG_INFO), message)
+
+
+def read_rules(path: str) -> dict[str, set[str]]:
+    rules: dict[str, set[str]] = {}
+    with open(path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            fields = line.split("#", 1)[0].split()
+            if not fields:
+                continue
+            account, principals = fields[0], fields[1:]
+            if not ACCOUNT_RE.match(account) or account in rules:
+                raise ValueError(f"{path}:{number}: bad or repeated account name")
+            if not principals or not all(PRINCIPAL_RE.match(p) for p in principals):
+                raise ValueError(f"{path}:{number}: account {account} needs valid principals")
+            rules[account] = set(principals)
+    if not rules:
+        raise ValueError(f"{path}: no account listed")
+    return rules
+
+
+class Watch:
+    def __init__(self, conf: str, state_dir: str, hook: str) -> None:
+        self.conf, self.hook = conf, hook
+        self.state_file = os.path.join(state_dir, "state.json")
+        self.rules = read_rules(conf)  # a broken file at start is an error
+        self.rules_mtime = os.stat(conf).st_mtime
+        self.state: dict = {"version": 1, "cursor": None, "since": None, "issued": 0, "last_issued": None,
+                            "keys": {}, "findings": []}
+        self.fresh = True
+        try:
+            with open(self.state_file, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and loaded.get("version") == 1 and isinstance(loaded.get("keys"), dict) \
+                    and isinstance(loaded.get("findings"), list):
+                self.state.update(loaded)
+                self.fresh = False
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as e:
+            log(f"state file not usable, starting again: {e}", alert=True)
+
+    def save(self) -> None:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.state_file), prefix=".state.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.state, f)
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, self.state_file)
+
+    def reload_rules(self) -> None:
+        try:
+            mtime = os.stat(self.conf).st_mtime
+            if mtime != self.rules_mtime:
+                self.rules_mtime = mtime
+                self.rules = read_rules(self.conf)
+                log(f"rules read again: {len(self.rules)} accounts")
+        except (OSError, ValueError) as e:
+            self.finding(int(time.time()), f"watch.conf not usable, old rules stay in use: {e}", "")
+
+    def finding(self, when: int, text: str, detail: str) -> None:
+        log(f"finding: {text}{' ' + detail if detail else ''}", alert=True)
+        self.state["findings"] = (self.state["findings"] + [{"t": when, "text": text}])[-MAX_FINDINGS:]
+        self.alert(text)
+
+    def alert(self, text: str) -> None:
+        try:
+            st = os.stat(self.hook)
+        except OSError:
+            return
+        if st.st_uid != 0 or st.st_mode & 0o022 or not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111:
+            log(f"{self.hook}: not used (must be a root-owned executable file, not writable by others)")
+            return
+        try:
+            result = subprocess.run([self.hook], input=text + "\n", text=True, capture_output=True, timeout=30,
+                                    check=False)
+            if result.returncode != 0:
+                log(f"{self.hook}: exit status {result.returncode}")
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"{self.hook}: {type(e).__name__}")
+
+    def judge(self, message: str) -> tuple[list[str], str, str]:
+        """-> (what is wrong, account or "", fingerprint or "")."""
+        m = ISSUED_RE.match(message)
+        if not m:
+            return ["a line of the signer that cannot be read"], "", ""
+        account = m["identity"].split("@", 1)[0]
+        serial, fp = m["serial"], m["fp"]
+        if "@" not in m["identity"]:
+            return [f"serial {serial}: identity {account[:40]!r} names no account"], "", fp
+        if account not in self.rules:
+            return [f"serial {serial}: account {account[:40]!r} is not in watch.conf"], "", fp
+        wrong = []
+        extra = sorted(set(m["principals"].split(",")) - self.rules[account])
+        if extra:
+            wrong.append(f"serial {serial}: {account} got {','.join(extra)[:120]}, not allowed by watch.conf")
+        return wrong, account, fp
+
+    def entry(self, entry: dict, baseline: bool = False) -> None:
+        message = entry.get("MESSAGE")
+        if not isinstance(message, str) or not message.startswith("issued:"):
+            return
+        try:
+            when = int(entry.get("__REALTIME_TIMESTAMP", "")) // 1_000_000
+        except (TypeError, ValueError):
+            when = int(time.time())
+        if not baseline:
+            self.reload_rules()
+        wrong, account, fp = self.judge(message)
+        if isinstance(entry.get("__CURSOR"), str):
+            self.state["cursor"] = entry["__CURSOR"]
+        if baseline:
+            if account and not wrong:
+                self.learn(account, fp)
+            return
+        self.state["issued"] += 1
+        self.state["last_issued"] = when
+        if account and not self.known(account, fp):
+            first = not self.state["keys"].get(account)
+            m = ISSUED_RE.match(message)
+            wrong.append(f"serial {m['serial']}: {'first' if first else 'new'} key for {account} ({m['type']})")
+            self.learn(account, fp)
+        for text in wrong:
+            self.finding(when, text, fp)
+        self.save()
+
+    def known(self, account: str, fp: str) -> bool:
+        return fp in self.state["keys"].get(account, [])
+
+    def learn(self, account: str, fp: str) -> None:
+        keys = self.state["keys"].setdefault(account, [])
+        if fp not in keys:
+            keys.append(fp)
+            del keys[:-MAX_KEYS]
+
+
+def journal(*args: str) -> list[str]:
+    return ["journalctl", "-t", SIGNER_TAG, "-o", "json", "--no-pager", *args]
+
+
+def entries(stream):
+    for line in stream:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            yield entry
+
+
+def main() -> int:
+    global quiet
+    p = argparse.ArgumentParser(description="Compare the certificates the SCA signer issued with watch.conf.")
+    p.add_argument("--conf", default=WATCH_CONF)
+    p.add_argument("--state-dir", default=STATE_DIR)
+    p.add_argument("--hook", default=ALERT_HOOK)
+    p.add_argument("--stdin", action="store_true", help="read journal entries (JSON lines) from stdin and stop (tests)")
+    p.add_argument("--baseline-stdin", action="store_true", help="with --stdin: treat the input as the past")
+    args = p.parse_args()
+    quiet = args.stdin
+    if not quiet:
+        syslog.openlog("sca-ca-watch", syslog.LOG_PID, syslog.LOG_AUTH)
+    try:
+        watch = Watch(args.conf, args.state_dir, args.hook)
+    except (OSError, ValueError) as e:
+        log(f"cannot start: {e}", alert=True)
+        return 2
+
+    if args.stdin:
+        for entry in entries(sys.stdin):
+            watch.entry(entry, baseline=args.baseline_stdin)
+        watch.state["since"] = watch.state["since"] or int(time.time())
+        watch.save()
+        return 0
+
+    if watch.fresh:
+        past = subprocess.run(journal(), capture_output=True, text=True, errors="replace", timeout=300, check=False)
+        seen = 0
+        for entry in entries(past.stdout.splitlines()):
+            watch.entry(entry, baseline=True)
+            seen += 1
+        watch.state["since"] = int(time.time())
+        watch.save()
+        learned = ", ".join(f"{a}={len(k)}" for a, k in sorted(watch.state["keys"].items())) or "none"
+        log(f"baseline: {seen} signer lines in the journal, keys learned: {learned}")
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    cursor = watch.state["cursor"]
+    started = time.monotonic()
+    follow = subprocess.Popen(journal("-f", *(["--after-cursor", cursor] if cursor else ["-n", "0"])),
+                              stdout=subprocess.PIPE, text=True, errors="replace")
+    log(f"watching the signer: {len(watch.rules)} accounts in {args.conf}")
+    try:
+        for entry in entries(follow.stdout):
+            watch.entry(entry)
+    finally:
+        follow.terminate()
+    # journalctl -f ended on its own: the position may be gone (journal rotated away)
+    if cursor and time.monotonic() - started < 10:
+        watch.state["cursor"] = None
+        watch.finding(int(time.time()), "position in the journal lost; certificates in between were not checked", "")
+        watch.save()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

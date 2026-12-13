@@ -1,0 +1,31 @@
+[Unit]
+Description=SCA user CA: compare issued certificates with /etc/sca-ca/watch.conf
+ConditionPathExists=/etc/sca-ca/watch.conf
+After=systemd-journald.service
+
+[Service]
+Type=exec
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+StateDirectory=sca-ca-watch
+StateDirectoryMode=0750
+ExecStart=/usr/local/libexec/sca-ca/watch
+Restart=always
+RestartSec=30
+# 2 = watch.conf cannot be read: stay stopped (and visibly failed) until it is fixed
+RestartPreventExitStatus=2
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# the optional hook /etc/sca-ca/watch-alert may send the finding somewhere
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

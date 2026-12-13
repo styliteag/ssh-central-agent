@@ -82,7 +82,7 @@ Rules that keep the levels apart:
 | `key-server/haproxy/sca-level@LEVEL@.cfg.in` | relay: key server port 990N → level-N jump host (HAProxy) |
 | `key-server/contrib/` | examples: `virtualhereclient.service` (USB-over-IP client), `sign-check` (sign test per level and CA) |
 | `status/` | optional status page: collector, static page, units (see `status/README.md`) |
-| `vtpm-backend/ca/`, `sshd_config.d/61-sca-ca.conf.in`, `sca-fwd/authorized_keys-ca.in` | user CA: signer, CA agent, tunnel login |
+| `vtpm-backend/ca/`, `sshd_config.d/61-sca-ca.conf.in`, `sca-fwd/authorized_keys-ca.in` | user CA: signer, CA agent, tunnel login, watch (second look at issued certificates) |
 
 ## Installation
 
@@ -378,6 +378,31 @@ sshd -t && systemctl reload ssh
 
 The CA public key is **not secret**: it is what the targets get. ECDSA P-384 because a TPM
 cannot hold Ed25519 or ML-DSA keys.
+
+**The signer trusts the key server.** It checks the form of a request (names, at most 32
+principals, at most 12 hours, key type), not whether the account may have these principals:
+that is decided by the broker on the key server. Whoever controls the broker (or is root on
+the key server) can get a certificate for any account and any key. The watch is the second
+look. It runs on the CA host, reads the signer's log and compares every issued certificate
+with a list that is kept **by hand on the CA host**:
+
+```sh
+install -m 0755 vtpm-backend/ca/watch /usr/local/libexec/sca-ca/watch
+install -m 0644 vtpm-backend/ca/watch.conf /etc/sca-ca/watch.conf      # then list the accounts
+install -m 0644 vtpm-backend/ca/sca-ca-watch.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now sca-ca-watch
+```
+
+- `watch.conf`: one line per account with the most principals it may get. Change it together
+  with a user's level or groups, otherwise the next certificate is reported.
+- A finding is raised for an unknown account, a principal that is not allowed, and a key not
+  seen before for the account (once per key; the first certificate of every user is one).
+- Findings go to the journal (`journalctl -t sca-ca-watch`, priority alert) and to
+  `/var/lib/sca-ca-watch/state.json`. If `/etc/sca-ca/watch-alert` exists (root-owned,
+  executable), it is run with the finding on stdin: use it to send a mail or a message.
+- The first start takes the certificates already in the journal as the baseline.
+- Limit: someone who is root on the CA host can stop the watch. If root on the key server
+  can log in as root on the CA host, only a message that has already left the host helps.
 
 ### 8. Key server: broker
 
