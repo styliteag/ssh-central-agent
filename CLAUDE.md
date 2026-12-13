@@ -14,7 +14,7 @@ the system works.
 ```
 local agent OR identity file (temp agent)
         │
-        ├──> ssh -a -F config_single sca-key "groups"      → security level (0-3)
+        ├──> ssh -a -F config_single sca-key "groups"      → security level (1-3)
         ├──> ssh -a -L ~/.ssh/scadev-agent.sock:/home/<user>/yubikey-agent.sock
         │        sca-key "ragent <args>"                   → remote YubiKey agent, forwarded
         └──> sca/agentmux.py merges local + remote sockets → ~/.ssh/scadev-mux.sock

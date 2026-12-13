@@ -150,7 +150,7 @@ def determine_security_level(
         ssh_output = result.stdout + result.stderr
 
         # Parse output for level-* groups
-        # Format: level-0, level-1, etc.
+        # Format: level-1, level-2, etc.
         level_pattern = r'level-(\d+)'
         matches = re.findall(level_pattern, ssh_output)
 

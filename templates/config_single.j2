@@ -41,21 +41,6 @@ Host sca-key sca-key_my sca-key_local sca-key_org sca-key_direct sca-key_mux
 	SetEnv SCA_LOCALUSER={{ remote_username }}
 
 # The sca-magic-jump is "magic" for the sed command in sca
-Host sca-jmp-level0 jmp0 jmp-level0 jump-level0 L0-sca-magic-jump
-    Tag sca-jmp
-	User {{ remote_username }}
-{% if single_key_server %}
-	HostName {{ first_key_server.host }}
-{% endif %}
-	ForwardAgent no
-	#IdentityAgent $LOCAL_SSH_AUTH_SOCK
-	IdentityAgent {{ mux_auth_sock }}
-	#BatchMode yes
-	ExitOnForwardFailure yes
-	ConnectTimeout 1
-	SendEnv SCA_LEVEL SCA_NOLEVEL
-	SetEnv SCA_LOCALUSER={{ remote_username }}
-
 Host sca-jmp-level1 jmp1 jmp-level1 jump-level1 L1-sca-magic-jump
 	Tag sca-jmp
 	User {{ remote_username }}
@@ -74,7 +59,6 @@ Host sca-jmp-level1 jmp1 jmp-level1 jump-level1 L1-sca-magic-jump
 	IdentityAgent {{ mux_auth_sock }}
 	SendEnv SCA_LEVEL SCA_NOLEVEL
 	SetEnv SCA_LOCALUSER={{ remote_username }}
-	#ProxyJump sca-jmp-level0
 
 Host sca-jmp-level2 jmp2 jmp-level2 jump-level2 L2-sca-magic-jump
 	Tag sca-jmp
@@ -94,7 +78,6 @@ Host sca-jmp-level2 jmp2 jmp-level2 jump-level2 L2-sca-magic-jump
 	IdentityAgent {{ mux_auth_sock }}
 	SendEnv SCA_LEVEL SCA_NOLEVEL
 	SetEnv SCA_LOCALUSER={{ remote_username }}
-	#ProxyJump sca-jmp-level0
 
 Host sca-jmp-level3 jmp3 jmp-level3 jump-level3 L3-sca-magic-jump
 	Tag sca-jmp
@@ -114,22 +97,6 @@ Host sca-jmp-level3 jmp3 jmp-level3 jump-level3 L3-sca-magic-jump
 	IdentityAgent {{ mux_auth_sock }}
 	SendEnv SCA_LEVEL SCA_NOLEVEL
 	SetEnv SCA_LOCALUSER={{ remote_username }}
-	#ProxyJump sca-jmp-level0
-
-Host sca-jmp-level0 jmp0 jmp-level0 jump-level0 L0-sca-magic-jump
-	Tag sca-jmp
-	User {{ remote_username }}
-{% if single_key_server %}
-	HostName {{ first_key_server.host }}
-	Port {{ first_key_server.port }}
-{% endif %}
-	ForwardAgent no
-	IdentityAgent {{ mux_auth_sock }}
-	#BatchMode yes
-	ExitOnForwardFailure yes
-	ConnectTimeout 1
-	SendEnv SCA_LEVEL SCA_NOLEVEL
-	SetEnv SCA_LOCALUSER={{ remote_username }}
 
 
 
@@ -144,7 +111,7 @@ Match tagged sca-jmp
 {% if multi_key_server %}
 # Multiple SCA key servers: the first one that accepts a TCP connection on its
 # port wins. Must follow the Host blocks above, which set the Tag. Port only
-# takes effect where no earlier block set one (sca-key, jump level 0).
+# takes effect where no earlier block set one (sca-key).
 {% for server in sca_key_servers %}
 {% if not loop.last %}
 Match tagged sca-key,sca-jmp exec "python3 -c 'import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout={{ sca_key_server_probe_timeout }}).close()' {{ server.host }} {{ server.port }} 2>/dev/null"
