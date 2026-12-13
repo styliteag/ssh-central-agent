@@ -13,15 +13,18 @@ Usage: sca-activity-collect [CONFIG]   (default /etc/sca-activity/activity.toml 
 
 Python 3.11+ (tomllib), stdlib only.
 
-Never written: key material, key comments (they hold card serials), key fingerprints, card serials.
-Written: time, host, user, client address/port, key type and source (yubikey/vtpm), certificate
-key ID and serial, purpose text of a signature (already reduced to printable text by the mux).
+Never written: key material, key comments (they hold card serials), fingerprints of user keys, card
+serials. Written: time, host, user, client address/port, key type and source (yubikey/vtpm),
+certificate key ID and serial, purpose text of a signature (already reduced to printable text by the
+mux), and for hostbound logins the target's host key fingerprint and name.
 Root logins on the jump hosts from the relay address are the key server's own automation (status,
 sca-manage) and are counted, not logged one by one.
 """
+import base64
 import datetime
 import glob
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -46,16 +49,19 @@ REMOTE = []  # (ssh alias, host name, level)
 RELAY_IP = ""
 LOCAL_HOST = socket.gethostname()
 TITLE = ""
+KNOWN_HOSTS = []  # known_hosts files naming target host keys (same as the muxes' --known-hosts)
 SSHD = ["-t", "sshd", "-t", "sshd-session"]
 
 CURSOR_RE = re.compile(r"[A-Za-z0-9=;]{10,300}")
 NAME_RE = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 IP_RE = re.compile(r"[0-9A-Fa-f.:]{2,45}")
 TYPE_RE = re.compile(r"[A-Za-z0-9@._-]{1,48}")
+HOSTNAME_RE = re.compile(r"[A-Za-z0-9._:-]{1,100}")
 
 SIGN_RE = re.compile(r"^(?:INFO |WARNING )?Sign (ok|FAILED): (\S+) key(?: \(.*?\))? via (\S+) agent for (.+?)"
                      r"(?: \[(.*?)\])?(?:: (.*))?$")
 PEER_RE = re.compile(r"^(\S+) \(pid (\d+)\)$")
+TARGET_RE = re.compile(r"^(.*?) to host (SHA256:[A-Za-z0-9+/]{43})(?: \((.{1,100})\))?$")
 ACCEPT_RE = re.compile(r"^Accepted (\S+) for (\S+) from (\S+) port (\d+) ssh2(?:: (\S+) \S+"
                        r"(?: ID (\S+).*? \(serial (\d+)\) CA)?)?")
 FAIL_RES = [
@@ -187,6 +193,12 @@ def parse_local(t, unit, comm, msg):
         if cmd:
             e["command"] = text(cmd)
         if purpose:
+            tg = TARGET_RE.match(purpose)
+            if tg:  # mux with --known-hosts: target host key (and name) of a hostbound login
+                purpose = tg.group(1)
+                e["target_key"] = tg.group(2)
+                if tg.group(3):
+                    e["target"] = clean(tg.group(3), HOSTNAME_RE, 100)
             e["purpose"] = text(purpose)
         return e
     if unit == "haproxy.service":
@@ -300,8 +312,36 @@ RANGES = [("10m", 600, 30, 0), ("1h", 3600, 60, 0), ("1d", 86400, 900, 0), ("7d"
           ("30d", 30 * 86400, 6 * 3600, 300), ("all", None, 86400, 300)]
 
 
+def host_names():
+    """{SHA256 fingerprint: first host name} from the known_hosts files (plain names only)."""
+    names = {}
+    for path in KNOWN_HOSTS:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 3 or fields[0].startswith(("#", "@", "|")):
+                continue
+            try:
+                blob = base64.b64decode(fields[2], validate=True)
+            except ValueError:
+                continue
+            fp = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+            name = re.sub(r"^\[(.+)\]:(\d+)$", r"\1:\2", fields[0].split(",")[0])
+            names.setdefault(fp, clean(name, HOSTNAME_RE, 100))
+    return names
+
+
 def prepare(ev):
-    """Links and pairs over all events: client address via relay, false failures, session duration."""
+    """Links and pairs over all events: client address via relay, false failures, session duration,
+    names of target hosts (the current known_hosts files also name older events)."""
+    names = host_names()
+    for e in ev:
+        if e.get("target_key") in names:
+            e["target"] = names[e["target_key"]]
     # jump-host logins arrive from the relay; the relay line with the same backend port names the client
     relay = {}
     for e in ev:
@@ -423,7 +463,7 @@ def write_atomic(path, obj, mode=0o600):
 
 
 def load_config(path):
-    global LOG, STATE, WEB_DIR, WEB, WEB_RANGE, BACKFILL, LEVELS, REMOTE, RELAY_IP, LOCAL_HOST, TITLE
+    global LOG, STATE, WEB_DIR, WEB, WEB_RANGE, BACKFILL, LEVELS, REMOTE, RELAY_IP, LOCAL_HOST, TITLE, KNOWN_HOSTS
     with open(path, "rb") as f:
         cfg = tomllib.load(f)
     LOG = cfg.get("log", LOG)
@@ -435,6 +475,7 @@ def load_config(path):
     RELAY_IP = cfg.get("relay_address", RELAY_IP)
     LOCAL_HOST = cfg.get("host", LOCAL_HOST)
     TITLE = cfg.get("title", TITLE)
+    KNOWN_HOSTS = list(cfg.get("known_hosts", KNOWN_HOSTS))
     REMOTE = [(r["ssh"], r["name"], int(r["level"])) for r in cfg.get("remote", [])]
     for alias, name, _lvl in REMOTE:
         if not NAME_RE.fullmatch(alias) or not NAME_RE.fullmatch(name):

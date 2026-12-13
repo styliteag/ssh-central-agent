@@ -724,11 +724,78 @@ def _certificate_key_id(blob: bytes) -> str:
     return _printable(key_id)
 
 
-def describe_sign_data(data: bytes) -> str:
+def host_key_fingerprint(blob: bytes) -> str:
+    """OpenSSH SHA256 fingerprint of a public key blob."""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode('ascii').rstrip("=")
+
+
+class KnownHostNames:
+    """
+    Host names for host key fingerprints, from known_hosts files (plain host
+    names only: hashed entries and @cert-authority/@revoked lines are skipped).
+    The files are read again when one of them changes.
+    """
+    CHECK_EVERY = 10  # seconds between checks for changed files
+
+    def __init__(self, paths: Sequence[str]) -> None:
+        self.paths = list(paths)
+        self.lock = threading.Lock()
+        self.names: dict[str, str] = {}
+        self.stamp = None
+        self.checked = 0.0
+
+    def _stamp(self):
+        stamp = []
+        for path in self.paths:
+            try:
+                st = os.stat(path)
+                stamp.append((path, st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamp.append((path, None, None))
+        return stamp
+
+    def _load(self) -> None:
+        names: dict[str, str] = {}
+        for path in self.paths:
+            try:
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    lines = f.readlines()
+            except OSError:
+                continue
+            for line in lines:
+                fields = line.split()
+                if len(fields) < 3 or fields[0].startswith(("#", "@", "|")):
+                    continue
+                try:
+                    blob = base64.b64decode(fields[2], validate=True)
+                except ValueError:
+                    continue
+                name = fields[0].split(",")[0]
+                m = re.fullmatch(r"\[(.+)\]:(\d+)", name)
+                if m:
+                    name = f"{m.group(1)}:{m.group(2)}"
+                names.setdefault(host_key_fingerprint(blob), _printable(name, 100))
+        self.names = names
+
+    def lookup(self, fingerprint: str) -> str:
+        """Host name for the fingerprint, '' when no file names it."""
+        with self.lock:
+            now = time.monotonic()
+            if now - self.checked >= self.CHECK_EVERY:
+                self.checked = now
+                stamp = self._stamp()
+                if stamp != self.stamp:
+                    self.stamp = stamp
+                    self._load()
+            return self.names.get(fingerprint, "")
+
+
+def describe_sign_data(data: bytes, host_names: "KnownHostNames | None" = None) -> str:
     """
     What a sign request is for, read from the data to be signed: a login
-    (user, certificate if one is used) or an ssh-keygen signature.
-    Returns '' for anything else.
+    (user, certificate if one is used, target host key for
+    publickey-hostbound-v00 logins, named from host_names) or an ssh-keygen
+    signature. Returns '' for anything else.
     """
     if data.startswith(b"SSHSIG"):
         try:
@@ -744,7 +811,7 @@ def describe_sign_data(data: bytes) -> str:
         _service, offset = _ssh_string(data, offset)
         method, offset = _ssh_string(data, offset)
         algorithm, offset = _ssh_string(data, offset + 1)  # behind the signature flag
-        public_key, _ = _ssh_string(data, offset)
+        public_key, offset = _ssh_string(data, offset)
     except (ValueError, IndexError):
         return ""
     if not method.startswith(b"publickey"):
@@ -753,6 +820,15 @@ def describe_sign_data(data: bytes) -> str:
     if algorithm.endswith(CERT_SUFFIX.encode()):
         key_id = _certificate_key_id(public_key)
         text += ' with certificate "{}"'.format(key_id) if key_id else " with certificate"
+    if method == b"publickey-hostbound-v00@openssh.com":
+        # OpenSSH 8.9+: the target's host key follows the user's key
+        try:
+            host_key, _ = _ssh_string(data, offset)
+        except ValueError:
+            return text
+        fingerprint = host_key_fingerprint(host_key)
+        name = host_names.lookup(fingerprint) if host_names else ""
+        text += f" to host {fingerprint}" + (f" ({name})" if name else "")
     return text
 
 
@@ -927,7 +1003,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
             command = self._peer_command()
             if command:
                 context += " [{}]".format(command)
-        purpose = describe_sign_data(data)
+        purpose = describe_sign_data(data, self.server.host_names)
         if purpose:
             context += ": " + purpose
         return context
@@ -1040,7 +1116,8 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
                  timeout: float | None = None,
                  list_timeout: float | None = None,
                  log_signs: bool = False,
-                 sign_marks: Sequence[str] | None = None) -> None:
+                 sign_marks: Sequence[str] | None = None,
+                 known_hosts: Sequence[str] | None = None) -> None:
         if not agent_socks:
             raise ValueError("at least one upstream agent socket is required")
         # XXX BaseServer is an old style class, so we need to explicitly call
@@ -1051,6 +1128,8 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
         if list_timeout:
             self.list_timeout = list_timeout
         self.log_signs = log_signs
+        # Names for the target host keys in the sign log
+        self.host_names = KnownHostNames(known_hosts) if known_hosts else None
         labels = list(labels or [])
         self._agents = []
         for index, agent_sock in enumerate(agent_socks):
@@ -1329,7 +1408,8 @@ def run_server(listen_path: str, upstreams: Sequence[tuple[str, str]],
                socket_mode: int = 0o660, socket_group: str | None = None,
                timeout: float | None = None,
                list_timeout: float | None = None,
-               log_signs: bool = False) -> int:
+               log_signs: bool = False,
+               known_hosts: Sequence[str] | None = None) -> int:
     """
     Serve the keys of all upstream agents on listen_path until SIGTERM or
     SIGINT. SIGHUP drops all upstream connections (they reconnect on the
@@ -1374,7 +1454,7 @@ def run_server(listen_path: str, upstreams: Sequence[tuple[str, str]],
                                   labels=[label or os.path.basename(path)
                                           for label, path in upstreams],
                                   timeout=timeout, list_timeout=list_timeout,
-                                  log_signs=log_signs)
+                                  log_signs=log_signs, known_hosts=known_hosts)
     except OSError as e:
         LOG.error("Cannot listen on %s: %s", listen_path, e)
         return 1
@@ -1481,6 +1561,9 @@ def main():
                         help='seconds to wait for key lists (default 5)')
     server.add_argument('--log-signs', action='store_true',
                         help='log every sign request with key, agent and client user')
+    server.add_argument('--known-hosts', action='append', default=[], metavar='FILE',
+                        help='known_hosts file naming the target host keys in the sign log '
+                             '(plain host names; may be repeated; read again when changed)')
     parser.add_argument('--sign-marks', metavar='MARKS', default='',
                         help='one letter per agent (SSH_AUTH_SOCK first, then --socket), '
                              'e.g. RL: each sign writes letter + count (R1, L1, ...) to stderr')
@@ -1511,7 +1594,8 @@ def main():
                 sys.exit(2)
         sys.exit(run_server(args.listen, upstreams, socket_mode=socket_mode,
                             socket_group=args.socket_group, timeout=args.timeout,
-                            list_timeout=args.list_timeout, log_signs=args.log_signs))
+                            list_timeout=args.list_timeout, log_signs=args.log_signs,
+                            known_hosts=args.known_hosts))
 
     if not args.socket:
         parser.error("--socket is required (or --listen for server mode)")

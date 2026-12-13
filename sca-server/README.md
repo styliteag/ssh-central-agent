@@ -244,6 +244,11 @@ systemctl daemon-reload
 systemctl enable --now sca-vtpm-bridge@1 sca-vtpm-bridge@2 sca-vtpm-bridge@3 sca-mux@1 sca-mux@2 sca-mux@3
 ```
 
+Optional: name the target hosts in the mux sign log. For logins of OpenSSH 8.9+ clients to 8.9+
+servers the mux logs the target's host key; `/etc/sca-mux/target-hosts` (known_hosts format, plain
+names, first name shown, read again when it changes) turns it into a name. It only names hosts:
+keep it apart from `/etc/sca-mux/known_hosts`, which pins the vTPM backend for the bridges.
+
 Drop `vtpm` or `yubikey` lines from `/etc/sca-mux/level-N.conf` if you have only one
 source (and skip the bridge units without a backend).
 

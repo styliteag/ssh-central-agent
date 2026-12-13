@@ -84,8 +84,8 @@ p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
       <table><thead><tr><th>User</th><th class="n">Logins</th><th class="n">Key uses</th><th>Keys used</th><th class="n">Ended during auth</th><th>Last login</th><th>Last key use</th></tr></thead><tbody id="users"></tbody></table>
     </section>
     <section class="wide"><h2>Key use (newest first)</h2>
-      <table><thead><tr><th>When</th><th>User</th><th>Level</th><th>Key</th><th>Result</th><th>For</th></tr></thead><tbody id="signs"></tbody></table>
-      <p class="note">Signatures logged by the level's agent mux on the key server (open the YubiKey sockets to the mux only, so none bypass it). "For" is read from the data to be signed: the login user on the target, or the namespace of an ssh-keygen signature.</p>
+      <table><thead><tr><th>When</th><th>User</th><th>Level</th><th>Key</th><th>Result</th><th>For</th><th>Target host</th></tr></thead><tbody id="signs"></tbody></table>
+      <p class="note">Signatures logged by the level's agent mux on the key server (open the YubiKey sockets to the mux only, so none bypass it). "For" is read from the data to be signed: the login user on the target, or the namespace of an ssh-keygen signature. "Target host" is the host key the client checked (OpenSSH 8.9+ clients), named from the known_hosts files given to the muxes (<code>--known-hosts</code>); grey: a host key no file names yet.</p>
     </section>
     <section class="wide"><h2>Logins (newest first)</h2>
       <table><thead><tr><th>When</th><th>Host</th><th>User</th><th>From</th><th>Auth</th><th>Duration</th></tr></thead><tbody id="logins"></tbody></table>
@@ -188,7 +188,8 @@ function render() {
   });
   fill("signs", d.signs.filter(only).slice(0, 200), function (e) {
     return [cell(fmt(e.t), "t"), cell(e.user), cell("L" + e.level), cell(e.source + " · " + e.keytype),
-            cell(e.ok ? "ok" : "FAILED", e.ok ? "ok" : "crit"), cell(e.purpose || "")];
+            cell(e.ok ? "ok" : "FAILED", e.ok ? "ok" : "crit"), cell(e.purpose || ""),
+            e.target ? cell(e.target) : e.target_key ? cell(e.target_key, "dim") : cell("")];
   });
   fill("logins", d.logins.filter(only).slice(0, 200), function (e) {
     var from = e.client ? e.client + " (via relay)" : e.from;

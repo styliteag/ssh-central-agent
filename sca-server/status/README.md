@@ -36,7 +36,9 @@ agent sessions of the sca clients (`agent_session`, from `ragent`) and certifica
 `activity.html` shows it for 10 minutes up to everything logged (`activity.html#1h`, `#30d`, …).
 
 It reads new journal entries every minute (journal cursors in its state file) and never writes key
-material, key comments (card serials) or fingerprints. Requirements on the key server:
+material, key comments (card serials) or fingerprints of user keys. For logins of OpenSSH 8.9+ clients
+to OpenSSH 8.9+ servers (publickey-hostbound) the mux logs the target's host key; `--known-hosts FILE`
+on the mux (and `known_hosts` in `activity.toml`) names it. Requirements on the key server:
 
 - the muxes run with `--log-signs` (the `sca-mux@.service` template does);
 - the YubiKey sockets are open to the mux users only (the `yubikey-agent-level@LEVEL@` template),

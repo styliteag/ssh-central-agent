@@ -11,6 +11,9 @@ levels = [1, 2, 3]                        # sca-mux@N units whose sign log is re
 # Address the jump hosts see for every relayed login (the key server's address towards them).
 # Root logins from it are the key server's own automation and are not logged one by one.
 relay_address = "192.0.2.3"
+# known_hosts files that name target host keys (give the muxes the same files with --known-hosts);
+# the page shows the name, or the host key fingerprint when no file names it.
+known_hosts = ["/etc/sca-mux/target-hosts"]
 
 # Jump hosts, read over SSH as root (BatchMode; pin their host keys in root's known_hosts first).
 # level = the HAProxy frontend whose name ends in this number relays to the host.
