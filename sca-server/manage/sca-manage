@@ -35,6 +35,7 @@ CONFIG = os.environ.get("SCA_MANAGE_CONFIG", "/etc/sca/manage.toml")
 BACKUP_ROOT = "/root/backup/sca-manage"
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 KEY_RE = re.compile(r"^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+( .*)?$")
+KEY_TYPE_RE = re.compile(r"^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp(256|384|521)|sk-[a-z0-9@.-]+)$")
 # [hosts.<name>] is written as a bare TOML key: no dots. "hostname" and "address" may be DNS names.
 NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 DNS_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -60,7 +61,9 @@ SETTINGS_DEFAULTS = {
     "jump_sources": ["127.0.0.1"],  # addresses allowed to reach the jump hosts (key server)
     "jump_nameservers": [],  # /etc/resolv.conf on jump hosts (glibc uses at most 3); empty: not managed
     "jump_search": [],
-    "manage_keys": True,  # false: users' authorized_keys belong to another tool (e.g. ssm); not checked or written
+    # users' authorized_keys: true = exactly the listed keys; "add" = the listed keys must be in it, other lines
+    # (another tool, e.g. ssm) and owner/mode are kept; false = not checked or written
+    "manage_keys": True,
 }
 
 
@@ -178,6 +181,37 @@ class Node:
             os.replace(tmp, path)
             self.changed_paths.add(path)
 
+    def add_keys(self, pw, keys: list[str], label: str) -> None:
+        """Append the keys missing from the account's authorized_keys; keep every other line, owner and mode."""
+        ssh_dir = os.path.join(pw.pw_dir, ".ssh")
+        path = os.path.join(ssh_dir, "authorized_keys")
+        old = None
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                old = f.read()
+        have = {_key_blob(ln) for ln in (old or "").splitlines()}
+        missing = [k for k in keys if _key_blob(k) not in have]
+        if not missing:
+            return
+        self.change(f"{'write' if old is None else 'add to'} {label}", "\n".join(f"+ {_key_label(k)}" for k in missing))
+        if not self.apply:
+            return
+        if old is None:
+            if not os.path.isdir(ssh_dir):
+                os.makedirs(ssh_dir, mode=0o700)
+                os.chown(ssh_dir, pw.pw_uid, pw.pw_gid)
+            self.file(path, "".join(k + "\n" for k in missing), 0o600, pw.pw_name, label)
+            return
+        st = os.stat(path)
+        self.remember(path)
+        fd, tmp = tempfile.mkstemp(dir=ssh_dir, prefix=".sca-manage.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(old + ("" if old.endswith("\n") or not old else "\n") + "".join(k + "\n" for k in missing))
+        os.chmod(tmp, st.st_mode & 0o7777)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, path)
+        self.changed_paths.add(path)
+
     def exclusive_dir(self, directory: str, keep: set[str]) -> None:
         if not os.path.isdir(directory):
             return
@@ -230,6 +264,8 @@ class Node:
                               f"keys of {name}", keys=True)
                 else:
                     self.file(ak, None, label=f"keys of {name}")
+            if u.get("add_keys"):
+                self.add_keys(pw, u["add_keys"], f"keys of {name}")
         for name in sorted(self.d.get("absent_users", [])):
             try:
                 pw = pwd.getpwnam(name)
@@ -499,8 +535,8 @@ def validate_settings(s: dict) -> list[str]:
     for k in ("principals_file", "ca_public_key", "shell"):
         if not isinstance(s[k], str) or not PATH_RE.match(s[k]):
             errors.append(f"settings: {k} must be an absolute path, got {s[k]!r}")
-    if not isinstance(s["manage_keys"], bool):
-        errors.append(f"settings: manage_keys must be true or false, got {s['manage_keys']!r}")
+    if s["manage_keys"] not in (True, False, "add"):
+        errors.append(f"settings: manage_keys must be true, false or \"add\", got {s['manage_keys']!r}")
     if not _is_port(s["jump_port"]):
         errors.append(f"settings: jump_port must be 1..65535, got {s['jump_port']!r}")
     return errors + _network_errors("settings: jump_", s["jump_sources"], s["jump_nameservers"], s["jump_search"])
@@ -596,8 +632,10 @@ def all_groups(cfg: dict) -> list[str]:
     return [f"level-{n}" for n in range(1, cfg["settings"]["levels"] + 1)] + sorted(cfg["groups"])
 
 
-def _user_state(fullname: str, keys: list[str], manage_keys: bool) -> dict:
-    """Desired state of one account; without "keys" the node leaves its authorized_keys alone."""
+def _user_state(fullname: str, keys: list[str], manage_keys: bool | str) -> dict:
+    """Desired state of one account; without "keys" or "add_keys" the node leaves its authorized_keys alone."""
+    if manage_keys == "add":
+        return {"fullname": fullname, "add_keys": keys}
     return {"fullname": fullname, "keys": keys} if manage_keys else {"fullname": fullname}
 
 
@@ -829,6 +867,15 @@ def cmd_apply(cfg: dict, args) -> int:
 
 
 # listing ----------------------------------------------------------------------------------
+
+def _key_blob(line: str) -> str:
+    """Key type and base64 of an authorized_keys line, without options and comment ("" if none)."""
+    parts = line.split()
+    for i, p in enumerate(parts[:-1]):
+        if KEY_TYPE_RE.match(p):
+            return p + " " + parts[i + 1]
+    return ""
+
 
 def _fp(key: str) -> str:
     r = subprocess.run(["ssh-keygen", "-l", "-f", "-"], input=key, capture_output=True, text=True, check=False)
