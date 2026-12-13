@@ -21,8 +21,10 @@ body { font: 15px/1.45 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
 .frame { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
 .top .title { font-size: 1.5rem; font-weight: 700; }
 .side { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; margin: 6px 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
-.side a { color: var(--accent); text-decoration: none; font-size: .92rem; }
-.side a:hover { text-decoration: underline; }
+.side { gap: 4px; padding-bottom: 0; }
+.side a { color: var(--dim); text-decoration: none; padding: 6px 12px; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.side a:hover { color: var(--text); }
+.side a.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
 .side .stamp { margin-left: auto; color: var(--dim); font-size: .85rem; }
 .state { display: flex; align-items: baseline; gap: 16px; margin: 0 0 16px; flex-wrap: wrap; }
 .state .word { font-size: 1.9rem; font-weight: 700; color: var(--nac); }
@@ -49,7 +51,7 @@ p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
 <div class="frame">
   <div class="top"><div class="title" id="title">CA watch</div></div>
   <nav class="side">
-    <a href="./">← Status page</a>
+    <a href="./">Status</a><a href="activity.html">Activity</a><a href="ca-watch.html" class="on">CA watch</a>
     <span class="stamp">Data from <span id="stamp">—</span></span>
   </nav>
   <div class="state"><span class="word" id="word">Loading …</span><span class="sub" id="sub"></span></div>

@@ -22,8 +22,10 @@ body { font: 15px/1.45 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
 .frame { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
 h1 { font-size: 1.5rem; margin: 0; }
 nav { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; margin: 6px 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
-nav a { color: var(--accent); text-decoration: none; font-size: .92rem; }
-nav a:hover { text-decoration: underline; }
+nav { gap: 4px; padding-bottom: 0; }
+nav a { color: var(--dim); text-decoration: none; padding: 6px 12px; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+nav a:hover { color: var(--text); }
+nav a.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
 nav .stamp { margin-left: auto; color: var(--dim); font-size: .85rem; }
 .state { display: flex; align-items: baseline; gap: 16px; margin: 0 0 16px; flex-wrap: wrap; }
 .state .word { font-size: 1.9rem; font-weight: 700; }
@@ -56,17 +58,14 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
 <div class="frame">
   <h1 id="title">SCA status</h1>
   <nav>
-    <a href="#users">Users</a> <a href="#levels">Levels</a> <a href="#local">Key server</a> <a href="#remote">Hosts</a>
-    <a href="#reach">Reachability</a> <a href="#certs">Certificates</a> <a href="#sync">sca-manage</a>
+    <a href="./" class="on">Status</a><a href="activity.html" id="ac-link" hidden>Activity</a><a href="ca-watch.html" id="cw-link" hidden>CA watch</a>
     <span class="stamp" id="stamp">—</span>
   </nav>
   <div class="state"><span class="word" id="word">Loading</span><span class="sub" id="sub">loading status…</span></div>
   <div class="grid">
     <section id="users" class="wide"><h2><span>Users</span><span id="us-s"></span></h2>
       <table><thead><tr><th>User</th><th>Online now</th><th>Online since</th><th>Last login</th><th>Where</th><th>Auth</th><th class="n">Logins</th></tr></thead><tbody id="us"></tbody></table>
-      <h3>Recent logins</h3>
-      <table><thead><tr><th>Time</th><th>User</th><th>Host</th><th>From</th><th>Auth</th></tr></thead><tbody id="ul"></tbody></table>
-      <p id="ac-link" hidden><a href="activity.html">Activity log: every key use, logins with client address, connections that ended during authentication</a></p></section>
+      </section>
     <section id="levels" class="wide"><h2><span>SSH agents per level</span><span id="lv-s"></span></h2>
       <table><thead><tr><th>Level</th><th class="n">YubiKey</th><th class="n">vTPM</th><th class="n">Mux (offered)</th><th>State</th></tr></thead><tbody id="lv"></tbody></table></section>
     <section id="local"><h2><span>Key server</span><span id="lo-s"></span></h2><dl class="kv" id="lo-kv"></dl><div class="units" id="lo-u"></div></section>
@@ -75,7 +74,7 @@ td.n, th.n { text-align: right; white-space: nowrap; font-variant-numeric: tabul
       <table><thead><tr><th>Host</th><th>Role</th><th class="n">Uptime</th><th>Kernel</th><th>Failed units</th><th>Watched units</th><th>Reboot</th><th>Time</th><th>State</th></tr></thead><tbody id="re"></tbody></table></section>
     <section id="reach"><h2><span>Reachability</span><span id="tc-s"></span></h2>
       <table><thead><tr><th>Target</th><th class="n">ms</th><th>State</th></tr></thead><tbody id="tc"></tbody></table></section>
-    <section id="certs"><h2><span>Certificate broker</span><span id="br-s"></span></h2><dl class="kv" id="br"></dl><p id="cw-link" hidden><a href="ca-watch.html">CA watch: all findings</a></p></section>
+    <section id="certs"><h2><span>Certificate broker</span><span id="br-s"></span></h2><dl class="kv" id="br"></dl></section>
     <section id="sync" class="wide" hidden><h2><span>sca-manage</span><span id="sm-s"></span></h2>
       <table><thead><tr><th>Node</th><th>Pending changes</th><th>State</th></tr></thead><tbody id="sm"></tbody></table></section>
   </div>
@@ -105,7 +104,7 @@ function render(d) {
   const exclude = new Set(d.user_hosts_exclude || []);
   const hosts = [{ name: L.hostname, sessions: L.sessions || {}, logins: L.logins || [], local: true }].concat(
     d.remote.filter((r) => !exclude.has(r.name) && !exclude.has(r.ssh)).map((r) => ({ name: r.name, sessions: r.sessions || {}, logins: r.logins || [] })));
-  const users = {}; const all = [];
+  const users = {};
   for (const h of hosts) {
     for (const [u, v] of Object.entries(h.sessions)) {
       const e = users[u] ||= { online: [], since: null, last: null, n: 0 };
@@ -113,7 +112,6 @@ function render(d) {
       if (v.since && (!e.since || v.since < e.since)) e.since = v.since;
     }
     for (const l of h.logins) {
-      all.push({ ...l, host: h.name, local: h.local });
       const e = users[l.user] ||= { online: [], since: null, last: null, n: 0 };
       e.n++; if (!e.last || l.t > e.last.t) e.last = { ...l, host: h.name };
     }
@@ -128,12 +126,6 @@ function render(d) {
   }
   if (!us.children.length) us.append(row(["no user logins in the period", "", "", "", "", "", ""]));
   $("us-s").textContent = Object.values(users).filter((e) => e.online.length).length + " online";
-  all.sort((a, b) => b.t - a.t); const ul = $("ul"); ul.replaceChildren(); const seen = {}; let shown = 0;
-  for (const l of all) {  // one row per user+host within 15 min (ssh opens many connections)
-    const k = l.user + "|" + l.host; if (seen[k] && seen[k] - l.t < 900) continue; seen[k] = l.t;
-    ul.append(row([fmt(l.t), l.user, l.host, l.local ? l.from : l.from + " (via key server)", l.auth + " (" + l.keytype + ")"]));
-    if (++shown >= 25) break;
-  }
   // levels
   const lv = $("lv"); lv.replaceChildren(); const ls = [];
   for (const l of d.levels) {

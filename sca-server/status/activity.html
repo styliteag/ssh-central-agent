@@ -22,22 +22,46 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 body { font: 15px/1.45 ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif; }
-.frame { max-width: 1280px; margin: 0 auto; padding: 18px 20px 40px; }
-.top .title { font-size: 1.5rem; font-weight: 700; }
-.side { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; margin: 6px 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
-.side a { color: var(--accent); text-decoration: none; font-size: .92rem; }
-.side a:hover { text-decoration: underline; }
-.side .stamp { margin-left: auto; color: var(--dim); font-size: .85rem; }
-.side select { font: inherit; font-size: .9rem; }
-.state { display: flex; align-items: baseline; gap: 16px; margin: 0 0 16px; flex-wrap: wrap; }
-.state .word { font-size: 1.9rem; font-weight: 700; color: var(--nac); }
-.state .word.ok { color: var(--okc); } .state .word.warn { color: var(--warnc); } .state .word.crit { color: var(--critc); }
-.state .sub { color: var(--dim); }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; align-items: start; }
-section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0 14px 12px; overflow-x: auto; }
-section h2 { margin: 0 -14px 10px; padding: 8px 14px; font-size: .95rem; background: var(--head); border-bottom: 1px solid var(--line);
-  border-radius: 10px 10px 0 0; position: sticky; left: 0; }
-section.wide { grid-column: 1 / -1; }
+.frame { max-width: 1280px; margin: 0 auto; padding: 14px 20px 40px; }
+/* page navigation, the same on every page */
+.pages { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 14px; flex-wrap: wrap; }
+.pages .title { font-weight: 700; font-size: 1.15rem; margin-right: 18px; }
+.pages a { color: var(--dim); text-decoration: none; padding: 8px 12px; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.pages a:hover { color: var(--text); }
+.pages a.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.pages .stamp { margin-left: auto; color: var(--dim); font-size: .85rem; }
+.toolbar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+.toolbar select { font: inherit; font-size: .9rem; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.seg button { font: inherit; font-size: .88rem; padding: 3px 10px; border: 0; border-left: 1px solid var(--line);
+  background: var(--panel); color: var(--text); cursor: pointer; }
+.seg button:first-child { border-left: 0; }
+.seg button.on { background: var(--accent); color: #fff; }
+.toolbar .src { color: var(--dim); font-size: .85rem; margin-left: auto; }
+.toolbar .src.bad { color: var(--warnc); }
+/* key figures */
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; cursor: pointer; text-align: left;
+  font: inherit; color: inherit; border-top: 3px solid var(--c, var(--line)); }
+.kpi:hover { border-color: var(--accent); border-top-color: var(--c, var(--accent)); }
+.kpi .v { font-size: 1.6rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.kpi .l { color: var(--dim); font-size: .85rem; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px 12px; margin-bottom: 14px; overflow-x: auto; }
+/* timeline: one row per kind, darker = more */
+.strips { display: grid; grid-template-columns: max-content 1fr max-content; gap: 5px 10px; align-items: center; }
+.strips .lab { font-size: .88rem; white-space: nowrap; }
+.strips .tot { font-size: .85rem; color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
+.strip { display: grid; gap: 1px; height: 14px; min-width: 500px; }
+.strip i { background: var(--cell); border-radius: 1px; }
+.axis { display: grid; font-size: .72rem; color: var(--dim); min-width: 500px; }
+.axis span { border-left: 1px solid var(--line); padding-left: 3px; }
+.cellnote { color: var(--dim); font-size: .8rem; margin-top: 6px; }
+/* tabs */
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 0 -14px 8px; padding: 0 10px; flex-wrap: wrap; }
+.tabs button { font: inherit; font-size: .92rem; background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  padding: 6px 10px; color: var(--dim); cursor: pointer; }
+.tabs button.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.tabs button .n { font-size: .78rem; color: var(--dim); margin-left: 4px; font-weight: 400; }
 table { width: 100%; border-collapse: collapse; }
 th { text-align: left; color: var(--dim); font-weight: 600; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; padding: 4px 6px; border-bottom: 1px solid var(--line); }
 td { padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -46,66 +70,32 @@ td.t { white-space: nowrap; font-variant-numeric: tabular-nums; width: 1%; paddi
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 td.none { color: var(--dim); }
 .ok { color: var(--okc); } .warn { color: var(--warnc); } .crit { color: var(--critc); } .dim { color: var(--dim); }
-p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
-/* hourly strips: one row per series, 168 cells (7 days), darker = more */
-.strips { display: grid; grid-template-columns: max-content 1fr max-content; gap: 4px 10px; align-items: center; }
-.strips .lab { font-size: .88rem; white-space: nowrap; }
-.strips .tot { font-size: .85rem; color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
-.strip { display: grid; gap: 1px; height: 16px; min-width: 500px; }
-.strip i { background: var(--cell); border-radius: 1px; }
-.axis { display: grid; font-size: .72rem; color: var(--dim); min-width: 500px; }
-.ranges { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
-.ranges button { font: inherit; font-size: .88rem; padding: 3px 10px; border: 0; border-left: 1px solid var(--line);
-  background: var(--panel); color: var(--text); cursor: pointer; }
-.ranges button:first-child { border-left: 0; }
-.ranges button.on { background: var(--accent); color: #fff; }
-.axis span { border-left: 1px solid var(--line); padding-left: 3px; }
-.legend { font-size: .82rem; color: var(--dim); margin-top: 8px; }
-.legend b { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin: 0 4px 0 10px; vertical-align: -1px; }
+.x { display: inline-block; font-size: .78rem; color: var(--dim); background: var(--head); border-radius: 8px; padding: 0 7px; margin-left: 6px; }
+p.note { color: var(--dim); font-size: .85rem; margin: 10px 0 0; }
 </style>
 </head>
 <body>
 <div class="frame">
-  <div class="top"><div class="title"><span id="ptitle">Activity</span> <span id="rtitle"></span></div></div>
-  <nav class="side">
-    <a href="./">← Status page</a>
-    <span class="ranges" id="ranges"></span>
-    <label>User <select id="user"><option value="">all</option></select></label>
+  <nav class="pages">
+    <span class="title" id="ptitle">Activity</span>
+    <a href="./">Status</a><a href="activity.html" class="on">Activity</a><a href="ca-watch.html">CA watch</a>
     <span class="stamp">Data from <span id="stamp">—</span></span>
   </nav>
-  <div class="state"><span class="word" id="word">Loading …</span><span class="sub" id="sub"></span></div>
-  <div class="grid">
-    <section class="wide"><h2 id="per">Over time</h2>
-      <div class="strips" id="strips"></div>
-      <div class="legend"><b style="background:var(--s1)"></b>key use (signatures by the agents on the key server)
-        <b style="background:var(--s2)"></b>logins (key server and jump hosts)<b style="background:var(--s4)"></b>onward connections from jump hosts<b style="background:var(--s3)"></b>connections that ended during authentication</div>
-    </section>
-    <section class="wide"><h2>Users</h2>
-      <table><thead><tr><th>User</th><th class="n">Logins</th><th class="n">Key uses</th><th>Keys used</th><th class="n">Onward</th><th class="n">Ended during auth</th><th>Last login</th><th>Last key use</th></tr></thead><tbody id="users"></tbody></table>
-    </section>
-    <section class="wide"><h2>Key use (newest first)</h2>
-      <table><thead><tr><th>When</th><th>User</th><th>Level</th><th>Key</th><th>Result</th><th>For</th><th>Target host</th></tr></thead><tbody id="signs"></tbody></table>
-      <p class="note">Signatures logged by the level's agent mux on the key server (open the YubiKey sockets to the mux only, so none bypass it). "For" is read from the data to be signed: the login user on the target, or the namespace of an ssh-keygen signature. "Target host" is the host key the client checked (OpenSSH 8.9+ clients), named from the known_hosts files given to the muxes (<code>--known-hosts</code>); grey: a host key no file names yet.</p>
-    </section>
-    <section class="wide"><h2>Logins (newest first)</h2>
-      <table><thead><tr><th>When</th><th>Host</th><th>User</th><th>From</th><th>Auth</th><th>Duration</th></tr></thead><tbody id="logins"></tbody></table>
-      <p class="note">Jump hosts see every login from the relay (the key server); the client address comes from the HAProxy log (backend source port, <code>bsrc=</code>). Root logins of the key server's own automation on the jump hosts are not listed.</p>
-    </section>
-    <section class="wide"><h2>Onward connections from the jump hosts (newest first)</h2>
-      <table><thead><tr><th>When</th><th>Jump host</th><th>User</th><th>To</th></tr></thead><tbody id="egress"></tbody></table>
-      <p class="note">Every new connection a user's session opens on a jump host (ProxyJump / <code>ssh -W</code> targets, onward ssh), from the jump hosts' kernel log (nftables output rule set by sca-manage). Names come from the known_hosts files of the activity config.</p>
-    </section>
-    <section class="wide"><h2>Connections that ended during authentication</h2>
-      <table><thead><tr><th>Host</th><th>User</th><th>From</th><th>Reason</th><th class="n">Count</th></tr></thead><tbody id="failed"></tbody></table>
-      <p class="note">A user with no login or key use in this range is shown in red. A client that offers keys the host does not accept and then gives up shows up here as well.</p>
-    </section>
-    <section><h2>Agent sessions (sca clients)</h2>
-      <table><thead><tr><th>When</th><th>User</th><th>Level</th><th>Client</th></tr></thead><tbody id="agents"></tbody></table>
-    </section>
-    <section><h2>Relay connections (HAProxy)</h2>
-      <table><thead><tr><th>When</th><th>Level</th><th>Client</th></tr></thead><tbody id="relay"></tbody></table>
-    </section>
+  <div class="toolbar">
+    <span class="seg" id="ranges"></span>
+    <label>User <select id="user"><option value="">all</option></select></label>
+    <span class="src" id="src"></span>
   </div>
+  <div class="kpis" id="kpis"></div>
+  <section>
+    <div class="strips" id="strips"></div>
+    <div class="cellnote" id="cellnote"></div>
+  </section>
+  <section>
+    <div class="tabs" id="tabs"></div>
+    <div id="panel"></div>
+    <p class="note" id="note"></p>
+  </section>
 </div>
 <script>
 "use strict";
@@ -113,15 +103,17 @@ var DATA = null;
 var RANGES = [["10m", "10 min", "last 10 minutes"], ["1h", "1 h", "last hour"], ["1d", "1 day", "last 24 hours"],
               ["7d", "7 days", "last 7 days"], ["30d", "30 days", "last 30 days"], ["all", "all", "everything logged"]];
 var RANGE = (location.hash || "").slice(1);
-if (!RANGES.some(function (r) { return r[0] === RANGE; })) RANGE = "7d";
-function bucketName(s) { return s < 60 ? s + " s" : s < 3600 ? s / 60 + " min" : s < 86400 ? s / 3600 + " h" : s / 86400 + " day"; }
-function label(t) {
-  var o = DATA.bucket_s < 3600 ? { hour: "2-digit", minute: "2-digit" } : DATA.bucket_s < 86400 ? { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit" } : { day: "2-digit", month: "2-digit" };
-  if (DATA.bucket_s < 3600 && DATA.buckets * DATA.bucket_s > 3 * 3600) o = { weekday: "short", hour: "2-digit", minute: "2-digit" };
-  return new Date(t * 1000).toLocaleString("de-DE", o);
-}
+if (!RANGES.some(function (r) { return r[0] === RANGE; })) RANGE = "1d";
+var TAB = "signs";
+try { TAB = localStorage.getItem("sca-activity-tab") || TAB; } catch (e) {}
+
+// kinds: tab key, label, color, series name
+var KINDS = [["signs", "Key use", "var(--s1)", "sign"], ["logins", "Logins", "var(--s2)", "login"],
+             ["egress", "Onward", "var(--s4)", "egress"], ["failed", "Ended during auth", "var(--s3)", "failed"]];
+
 function $(id) { return document.getElementById(id); }
 function fmt(t) { return t ? new Date(t * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "medium" }) : "—"; }
+function hm(t) { return new Date(t * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }); }
 function dur(s) {
   if (s == null) return "";
   if (s < 60) return s + " s";
@@ -129,97 +121,159 @@ function dur(s) {
   return Math.floor(s / 3600) + " h " + Math.round((s % 3600) / 60) + " min";
 }
 function cell(text, cls) { var td = document.createElement("td"); td.textContent = text == null ? "" : String(text); if (cls) td.className = cls; return td; }
-function fill(id, rows, cols, empty) {
-  var tb = $(id); tb.replaceChildren();
-  rows.forEach(function (r) { var tr = document.createElement("tr"); cols(r).forEach(function (c) { tr.append(c); }); tb.append(tr); });
-  if (!rows.length) { var tr = document.createElement("tr"), td = cell(empty || "None.", "none"); td.colSpan = 9; tr.append(td); tb.append(tr); }
-}
-function strip(label, values, color, total) {
-  var max = Math.max.apply(null, values.concat([1]));
-  var l = document.createElement("div"); l.className = "lab"; l.textContent = label;
-  var s = document.createElement("div"); s.className = "strip";
-  var start = DATA.window_start, step = DATA.bucket_s;
-  s.style.gridTemplateColumns = "repeat(" + values.length + ", 1fr)";
-  values.forEach(function (v, i) {
-    var c = document.createElement("i");
-    if (v) { c.style.background = color; c.style.opacity = String(0.25 + 0.75 * Math.sqrt(v / max)); }
-    c.title = fmt(start + i * step).slice(0, -3) + " · " + v;
-    s.append(c);
-  });
-  var t = document.createElement("div"); t.className = "tot"; t.textContent = total;
-  $("strips").append(l, s, t);
-}
 function sum(a) { return a.reduce(function (x, y) { return x + y; }, 0); }
+function bucketName(s) { return s < 60 ? s + " s" : s < 3600 ? s / 60 + " min" : s < 86400 ? s / 3600 + " h" : s / 86400 + " day"; }
+function label(t) {
+  var d = DATA, o = d.bucket_s < 3600 ? { hour: "2-digit", minute: "2-digit" } : d.bucket_s < 86400 ? { weekday: "short", hour: "2-digit" } : { day: "2-digit", month: "2-digit" };
+  if (d.bucket_s < 3600 && d.buckets * d.bucket_s > 3 * 3600) o = { weekday: "short", hour: "2-digit", minute: "2-digit" };
+  return new Date(t * 1000).toLocaleString("de-DE", o);
+}
+function addSeries(into, add) { if (!add) return into; if (!into) return add.slice(); for (var i = 0; i < add.length; i++) into[i] += add[i]; return into; }
+
+/* rows come grouped from the collector: {e: newest event, n, first, last, open}, newest first */
+function rows(list, sel) { return (list || []).filter(function (g) { return !sel || g.e.user === sel; }); }
+function when(g) { return g.n > 1 ? fmt(g.first).slice(0, -3) + " – " + hm(g.last) : fmt(g.last); }
+function withCount(td, g) { if (g.n > 1) { var s = document.createElement("span"); s.className = "x"; s.textContent = "×" + g.n; td.append(s); } return td; }
+
+function fill(head, groups, cols, empty) {
+  var t = document.createElement("table"), th = document.createElement("thead"), tr = document.createElement("tr");
+  head.forEach(function (h) { var c = document.createElement("th"); c.textContent = h; tr.append(c); });
+  th.append(tr); t.append(th);
+  var tb = document.createElement("tbody");
+  groups.slice(0, 150).forEach(function (g) { var r = document.createElement("tr"); cols(g).forEach(function (c) { r.append(c); }); tb.append(r); });
+  if (!groups.length) { var r = document.createElement("tr"), c = cell(empty || "Nothing in this range.", "none"); c.colSpan = head.length; r.append(c); tb.append(r); }
+  t.append(tb);
+  $("panel").replaceChildren(t);
+}
+
+var TABS = {
+  signs: { label: "Key use", note: 'Signatures logged by the agent mux of each level on the key server. "For" comes from the data to be signed; "Target host" is the host key the client checked (OpenSSH 8.9+ on both sides), named from the known_hosts files given to the muxes; grey: not named yet.',
+    render: function (d, sel) {
+      fill(["When", "User", "Key", "Result", "For", "Target host"], rows(d.signs, sel), function (g) {
+        var e = g.e;
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell("L" + e.level + " " + e.source + " · " + e.keytype),
+                cell(e.ok ? "ok" : "FAILED", e.ok ? "ok" : "crit"), cell(e.purpose || ""),
+                e.target ? cell(e.target) : e.target_key ? cell(e.target_key, "dim") : cell("")];
+      });
+    } },
+  logins: { label: "Logins", note: "Logins on the key server and the jump hosts. The same user, host and client again within 15 minutes is one row. Jump hosts see every login from the relay; the client address comes from the HAProxy log.",
+    render: function (d, sel) {
+      fill(["When", "User", "Host", "From", "Auth", "Session"], rows(d.logins, sel), function (g) {
+        var e = g.e, from = e.client ? e.client + " (via relay)" : e.from;
+        var auth = e.auth === "certificate" ? "certificate " + (e.cert_id || "") + (e.cert_serial != null ? " #" + e.cert_serial : "") : (e.auth || e.method) + (e.keytype ? " · " + e.keytype : "");
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host), cell(from), cell(auth),
+                g.open ? cell("open", "ok") : cell(g.n > 1 ? "" : dur(e.duration_s), "dim")];
+      });
+    } },
+  egress: { label: "Onward", note: "New connections a user's session opened on a jump host (ProxyJump / ssh -W targets, onward ssh), from the jump hosts' kernel log. Connections the client makes directly are not seen here.",
+    render: function (d, sel) {
+      fill(["When", "User", "Jump host", "To"], rows(d.egress, sel), function (g) {
+        var e = g.e, to = (e.to_name ? e.to_name + " (" + e.to + ")" : e.to) + (e.to_port ? ":" + e.to_port : "") + (e.proto && e.proto !== "TCP" ? " " + e.proto : "");
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.host), cell(to)];
+      });
+    } },
+  failed: { label: "Ended during auth", note: "Connections that ended before a login, per host, user and client. A client that offers keys the host does not accept and then gives up shows up here, too. Red: a user with no login or key use in this range.",
+    render: function (d, sel) {
+      fill(["Host", "User", "From", "Reason", "Count"], d.failed.filter(function (e) { return !sel || e.user === sel; }), function (e) {
+        return [cell(e.host), cell(e.user || "—", e.known_user ? "" : "crit"), cell(e.from), cell(e.reason), cell(e.count, "n")];
+      });
+    } },
+  agents: { label: "Agent sessions", note: "Agent sessions the sca clients opened on the key server (ragent).",
+    render: function (d, sel) {
+      fill(["When", "User", "Level", "Client"], rows(d.agent_sessions, sel), function (g) {
+        var e = g.e;
+        return [cell(when(g), "t"), withCount(cell(e.user), g), cell(e.level != null ? "L" + e.level : ""), cell((e.client_host || "") + (e.from ? " · " + e.from : ""))];
+      });
+    } },
+  users: { label: "Users", note: "", render: function (d, sel) {
+    var users = Object.keys(d.per_user).sort().filter(function (u) { return !sel || u === sel; });
+    fill(["User", "Logins", "Key uses", "Keys used", "Onward", "Ended during auth", "Last login", "Last key use"],
+      users.map(function (u) { return { u: u, p: d.per_user[u] }; }), function (g) {
+        var p = g.p, src = Object.keys(p.sources).sort().map(function (k) { return k + " ×" + p.sources[k]; }).join(", ");
+        return [cell(g.u), cell(p.logins, "n"), cell(p.signs + (p.signs_failed ? " (" + p.signs_failed + " failed)" : ""), "n"), cell(src),
+                cell(p.egress || 0, "n"), cell(p.failed, "n"), cell(fmt(p.last_login), "t"), cell(fmt(p.last_sign), "t")];
+      });
+  } },
+};
+var TAB_ORDER = ["signs", "logins", "egress", "failed", "agents", "users"];
+if (!TABS[TAB]) TAB = "signs";
+
+function counts(d, sel) {
+  if (!sel) return { signs: d.counts.sign, logins: d.counts.login, egress: d.counts.egress || 0, failed: d.counts.login_failed,
+                     agents: d.counts.agent_session, users: Object.keys(d.per_user).length };
+  var p = d.per_user[sel] || { signs: 0, logins: 0, failed: 0 };
+  return { signs: p.signs, logins: p.logins, egress: p.egress || 0, failed: p.failed,
+           agents: rows(d.agent_sessions, sel).reduce(function (a, g) { return a + g.n; }, 0), users: 1 };
+}
+
 function render() {
-  var d = DATA, sel = $("user").value;
-  var only = function (e) { return !sel || e.user === sel; };
+  var d = DATA, sel = $("user").value, c = counts(d, sel);
   $("stamp").textContent = fmt(d.generated);
+  if (d.title) { $("ptitle").textContent = d.title; document.title = d.title + " · Activity"; }
   var bad = Object.keys(d.sources_ok).filter(function (k) { return !d.sources_ok[k]; });
-  var c = d.counts;
-  var word = $("word");
-  word.className = "word " + (bad.length ? "warn" : "ok");
-  word.textContent = c.login + (c.login === 1 ? " login · " : " logins · ") + c.sign + (c.sign === 1 ? " key use" : " key uses");
-  $("sub").textContent = bad.length ? "could not read: " + bad.join(", ") : "all sources read (" + Object.keys(d.sources_ok).join(", ") + ")";
-  if (d.title) { $("ptitle").textContent = d.title + " · Activity"; document.title = d.title + " · Activity"; }
+  $("src").className = "src" + (bad.length ? " bad" : "");
+  $("src").textContent = bad.length ? "could not read: " + bad.join(", ") : "sources: " + Object.keys(d.sources_ok).join(", ");
 
-  $("strips").replaceChildren();
-  var axis = document.createElement("div"); axis.className = "axis";
-  var ticks = Math.min(d.buckets, 6), per = d.buckets / ticks;
-  axis.style.gridTemplateColumns = "repeat(" + ticks + ", 1fr)";
-  for (var k = 0; k < ticks; k++) { var sp = document.createElement("span"); sp.textContent = label(d.window_start + Math.round(k * per) * d.bucket_s); axis.append(sp); }
-  $("per").textContent = "Over time (one cell = " + bucketName(d.bucket_s) + ")";
-  var rn = RANGES.filter(function (r) { return r[0] === RANGE; })[0];
-  $("rtitle").textContent = "(" + rn[2] + ")";
-  var e1 = document.createElement("div"), e2 = document.createElement("div"); $("strips").append(e1, axis, e2);
-  var users = Object.keys(d.per_user).sort();
-  users.filter(function (u) { return !sel || u === sel; }).forEach(function (u) {
-    var s = (d.series.sign || {})[u], g = (d.series.login || {})[u];
-    if (s) strip(u + " · key use", s, "var(--s1)", sum(s));
-    if (g) strip(u + " · logins", g, "var(--s2)", sum(g));
-    var x = (d.series.egress || {})[u];
-    if (x) strip(u + " · onward", x, "var(--s4)", sum(x));
-  });
-  if (!sel) Object.keys(d.series.failed || {}).sort().forEach(function (h) { strip(h + " · ended in auth", d.series.failed[h], "var(--s3)", sum(d.series.failed[h])); });
-
-  var opts = $("user");
+  // the user list follows the range and keeps the selection
+  var users = Object.keys(d.per_user).sort(), opts = $("user");
   while (opts.options.length > 1) opts.remove(1);
   users.concat(sel && users.indexOf(sel) < 0 ? [sel] : []).forEach(function (u) { var o = document.createElement("option"); o.value = o.textContent = u; opts.append(o); });
   opts.value = sel;
 
-  fill("users", users.filter(function (u) { return !sel || u === sel; }), function (u) {
-    var p = d.per_user[u];
-    var src = Object.keys(p.sources).sort().map(function (k) { return k + " ×" + p.sources[k]; }).join(", ");
-    return [cell(u), cell(p.logins, "n"), cell(p.signs + (p.signs_failed ? " (" + p.signs_failed + " failed)" : ""), "n"), cell(src),
-            cell(p.egress || 0, "n"), cell(p.failed, "n"), cell(fmt(p.last_login), "t"), cell(fmt(p.last_sign), "t")];
+  // key figures; a click opens the tab
+  var k = $("kpis"); k.replaceChildren();
+  KINDS.concat([["agents", "Agent sessions", "var(--line)"]]).forEach(function (x) {
+    var b = document.createElement("button"); b.type = "button"; b.className = "kpi"; b.style.setProperty("--c", x[2]);
+    var v = document.createElement("div"); v.className = "v"; v.textContent = c[x[0]];
+    var l = document.createElement("div"); l.className = "l"; l.textContent = x[1];
+    b.append(v, l); b.addEventListener("click", function () { TAB = x[0]; saveTab(); render(); }); k.append(b);
   });
-  fill("signs", d.signs.filter(only).slice(0, 200), function (e) {
-    return [cell(fmt(e.t), "t"), cell(e.user), cell("L" + e.level), cell(e.source + " · " + e.keytype),
-            cell(e.ok ? "ok" : "FAILED", e.ok ? "ok" : "crit"), cell(e.purpose || ""),
-            e.target ? cell(e.target) : e.target_key ? cell(e.target_key, "dim") : cell("")];
+
+  // timeline: one row per kind (all users, or the selected one)
+  var st = $("strips"); st.replaceChildren();
+  var ticks = Math.min(d.buckets, 6), per = d.buckets / ticks, axis = document.createElement("div");
+  axis.className = "axis"; axis.style.gridTemplateColumns = "repeat(" + ticks + ", 1fr)";
+  for (var i = 0; i < ticks; i++) { var sp = document.createElement("span"); sp.textContent = label(d.window_start + Math.round(i * per) * d.bucket_s); axis.append(sp); }
+  st.append(document.createElement("div"), axis, document.createElement("div"));
+  KINDS.forEach(function (x) {
+    var s = d.series[x[3]] || {}, values = null;
+    if (x[0] === "failed") {  // kept per host, not per user
+      if (sel) return;
+      Object.keys(s).forEach(function (h) { values = addSeries(values, s[h]); });
+    } else if (sel) values = s[sel] ? s[sel].slice() : null;
+    else Object.keys(s).forEach(function (u) { values = addSeries(values, s[u]); });
+    values = values || new Array(d.buckets).fill(0);
+    var max = Math.max.apply(null, values.concat([1]));
+    var l = document.createElement("div"); l.className = "lab"; l.textContent = x[1];
+    var row = document.createElement("div"); row.className = "strip"; row.style.gridTemplateColumns = "repeat(" + values.length + ", 1fr)";
+    values.forEach(function (v, j) {
+      var ce = document.createElement("i");
+      if (v) { ce.style.background = x[2]; ce.style.opacity = String(0.25 + 0.75 * Math.sqrt(v / max)); }
+      ce.title = fmt(d.window_start + j * d.bucket_s).slice(0, -3) + " · " + v;
+      row.append(ce);
+    });
+    var t = document.createElement("div"); t.className = "tot"; t.textContent = sum(values);
+    st.append(l, row, t);
   });
-  fill("logins", d.logins.filter(only).slice(0, 200), function (e) {
-    var from = e.client ? e.client + " (via relay)" : e.from;
-    var auth = e.auth === "certificate" ? "certificate " + (e.cert_id || "") + (e.cert_serial != null ? " #" + e.cert_serial : "") : (e.auth || e.method) + (e.keytype ? " · " + e.keytype : "");
-    return [cell(fmt(e.t), "t"), cell(e.host), cell(e.user), cell(from), cell(auth),
-            e.open ? cell("open", "ok") : cell(dur(e.duration_s), "dim")];
+  var rn = RANGES.filter(function (r) { return r[0] === RANGE; })[0];
+  $("cellnote").textContent = rn[2] + " · one cell = " + bucketName(d.bucket_s) + (sel ? " · user " + sel : "");
+
+  // tabs
+  var tabs = $("tabs"); tabs.replaceChildren();
+  TAB_ORDER.forEach(function (key) {
+    var b = document.createElement("button"); b.type = "button"; b.className = key === TAB ? "on" : "";
+    b.textContent = TABS[key].label;
+    var n = document.createElement("span"); n.className = "n"; n.textContent = c[key]; b.append(n);
+    b.addEventListener("click", function () { TAB = key; saveTab(); render(); });
+    tabs.append(b);
   });
-  fill("egress", (d.egress || []).filter(only).slice(0, 200), function (e) {
-    var to = (e.to_name ? e.to_name + " (" + e.to + ")" : e.to) + (e.to_port ? ":" + e.to_port : "") + (e.proto && e.proto !== "TCP" ? " " + e.proto : "");
-    return [cell(fmt(e.t), "t"), cell(e.host), cell(e.user), cell(to)];
-  });
-  fill("failed", d.failed.filter(only), function (e) {
-    return [cell(e.host), cell(e.user || "—", e.known_user ? "" : "crit"), cell(e.from), cell(e.reason), cell(e.count, "n")];
-  });
-  fill("agents", d.agent_sessions.filter(only).slice(0, 50), function (e) {
-    return [cell(fmt(e.t), "t"), cell(e.user), cell(e.level != null ? "L" + e.level : ""), cell((e.client_host || "") + (e.from ? " · " + e.from : ""))];
-  });
-  fill("relay", d.relay.slice(0, 50), function (e) {
-    return [cell(fmt(e.t), "t"), cell("L" + e.level), cell(e.from)];
-  });
+  TABS[TAB].render(d, sel);
+  $("note").textContent = TABS[TAB].note;
 }
+function saveTab() { try { localStorage.setItem("sca-activity-tab", TAB); } catch (e) {} }
 function load() {
   fetch("activity-" + RANGE + ".json", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (d) { DATA = d; render(); })
-    .catch(function () { $("word").className = "word warn"; $("word").textContent = "No data"; $("sub").textContent = "activity.json could not be read"; });
+    .catch(function () { $("src").className = "src bad"; $("src").textContent = "activity-" + RANGE + ".json could not be read"; });
 }
 $("user").addEventListener("change", function () { if (DATA) render(); });
 RANGES.forEach(function (r) {
@@ -228,8 +282,7 @@ RANGES.forEach(function (r) {
   $("ranges").append(b);
 });
 function mark() { Array.prototype.forEach.call($("ranges").children, function (b) { b.className = b.dataset.r === RANGE ? "on" : ""; }); }
-mark();
-load(); setInterval(load, 60000);
+mark(); load(); setInterval(load, 60000);
 </script>
 </body>
 </html>

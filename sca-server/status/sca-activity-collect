@@ -43,6 +43,8 @@ STATE = "/var/lib/sca-activity/cursors.json"
 WEB_DIR = "/var/www/sca-status"
 WEB = WEB_DIR + "/activity.json"
 WEB_RANGE = WEB_DIR + "/activity-{}.json"
+GROUP_GAP = 900  # seconds: repeated events closer than this are one row on the page
+LOCAL_ADDRESSES = ("127.0.0.1", "::1")  # relay connections from the key server itself (reachability checks)
 BACKFILL = "-7d"
 LEVELS = [1, 2, 3]
 REMOTE = []  # (ssh alias, host name, level)
@@ -417,7 +419,7 @@ def build(ev, now, length, step, status, counters, name):
         n = length // step
     start_b = int(now // step) - n + 1
     since = start_b * step if length is None else now - length
-    ev = [e for e in ev if e["t"] >= since]
+    ev = [e for e in ev if e["t"] >= since and not (e["type"] == "relay" and e.get("from") in LOCAL_ADDRESSES)]
 
     def bucket(kind, key):
         b = series.setdefault(kind, {}).setdefault(key, [0] * n)
@@ -464,14 +466,38 @@ def build(ev, now, length, step, status, counters, name):
     def last(kind, k):
         return [e for e in ev if e["type"] == kind][-k:][::-1]
 
+    def grouped(kind, key, k=300):
+        """Newest first; the same key again within GROUP_GAP joins the row: {e (newest), n, first, last, open}."""
+        out, cur = [], {}
+        for e in reversed([x for x in ev if x["type"] == kind]):
+            kk = key(e)
+            g = cur.get(kk)
+            if g and g["first"] - e["t"] < GROUP_GAP:
+                g["n"] += 1
+                g["first"] = e["t"]
+                g["open"] = g["open"] or bool(e.get("open"))
+                continue
+            if len(out) >= k:
+                continue
+            g = {"e": e, "n": 1, "first": e["t"], "last": e["t"], "open": bool(e.get("open"))}
+            cur[kk] = g
+            out.append(g)
+        return out
+
     return {
         "generated": int(now), "title": TITLE, "range": name, "since": int(since), "window_start": start_b * step,
         "bucket_s": step, "buckets": n,
         "sources_ok": status, "automation_logins_this_run": counters.get("automation_logins", 0),
         "per_user": per_user, "series": series,
-        "signs": last("sign", 300), "logins": last("login", 300),
-        "agent_sessions": last("agent_session", 100), "cert_errors": last("cert_error", 50),
-        "failed": failed[:100], "relay": last("relay", 100), "egress": last("egress", 300),
+        # grouped rows for the page (same key within GROUP_GAP: one row with count and time span)
+        "signs": grouped("sign", lambda e: (e.get("user"), e.get("level"), e.get("source"), e.get("ok"),
+                                            e.get("purpose"), e.get("target") or e.get("target_key"))),
+        "logins": grouped("login", lambda e: (e.get("user"), e["host"], e.get("client") or e.get("from"),
+                                              e.get("auth"), e.get("cert_serial"))),
+        "egress": grouped("egress", lambda e: (e.get("user"), e["host"], e.get("to"), e.get("to_port"), e.get("proto"))),
+        "agent_sessions": grouped("agent_session", lambda e: (e.get("user"), e.get("level"), e.get("client_host"),
+                                                              e.get("from")), 100),
+        "cert_errors": last("cert_error", 50), "failed": failed[:100],
         "counts": {k: sum(1 for e in ev if e["type"] == k)
                    for k in ("sign", "login", "login_failed", "logout", "relay", "agent_session", "cert_error",
                              "egress")},
