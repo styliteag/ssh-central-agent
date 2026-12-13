@@ -642,20 +642,59 @@ def cmd_user(cfg: dict, args) -> int:
 
 def cmd_key(cfg: dict, args) -> int:
     if args.action == "list":
+        c = _colors()
+        if args.name and args.name not in cfg["users"]:
+            raise Error(f"no user {args.name}")
         for n in sorted([args.name] if args.name else cfg["users"]):
-            for k in cfg["users"].get(n, {}).get("keys", []):
-                print(f"{n:<10} {_fp(k)} {_key_label(k)}")
+            keys = cfg["users"][n].get("keys", [])
+            print(f"{c['h']}{n}{c['x']}  {c['d']}{len(keys)} key(s){c['x']}")
+            for k in keys:
+                print(f"  {c['c']}{_fp(k)}{c['x']}\n  {k}")
+            print()
         return 0
     u = cfg["users"].get(args.name)
     if u is None:
         raise Error(f"no user {args.name}")
     if args.action == "add":
         text = args.key
-        if os.path.isfile(text):
+        if text in (None, "-"):
+            if sys.stdin.isatty():
+                print(f"Paste the public key line(s) for {args.name} (the .pub content, one key per line),\n"
+                      "then press Enter on an empty line (or Ctrl-D):")
+                lines = []
+                with contextlib.suppress(EOFError):
+                    while True:
+                        ln = input()
+                        if not ln.strip():
+                            break
+                        lines.append(ln)
+                text = "\n".join(lines)
+            else:
+                text = sys.stdin.read()
+        elif os.path.isfile(text):
             with open(text, encoding="utf-8") as f:
                 text = f.read()
-        new = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-        u.setdefault("keys", []).extend(k for k in new if k not in u["keys"])
+        if "PRIVATE KEY" in text:
+            raise Error("that is a PRIVATE key - never paste it anywhere; use the .pub file content")
+        new = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not new:
+            raise Error("no key given")
+        for k in new:
+            if not KEY_RE.match(k) or _fp(k) == "?":
+                raise Error(f"not a valid public key line: {k[:50]}...")
+        keys = u.setdefault("keys", [])
+        blobs = {k.split()[1] for k in keys}
+        added = 0
+        for k in new:
+            if k.split()[1] in blobs:
+                print(f"  already present: {_fp(k)} {_key_label(k)}")
+            else:
+                keys.append(k)
+                blobs.add(k.split()[1])
+                added += 1
+                print(f"  added: {_fp(k)} {_key_label(k)}")
+        if not added:
+            return 0
     else:
         before = len(u.get("keys", []))
         u["keys"] = [k for k in u.get("keys", []) if args.key not in (_fp(k), k) and not k.endswith(" " + args.key)]
@@ -755,46 +794,199 @@ def cmd_import(cfg: dict, args) -> int:
     return 3
 
 
+# --- command line help -------------------------------------------------------------------
+def _colors() -> dict:
+    on = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+    codes = {"b": "1", "d": "2", "h": "1;36", "c": "33", "g": "32", "r": "31", "k": "36", "x": "0"}
+    return {k: (f"\033[{v}m" if on else "") for k, v in codes.items()}
+
+
+# per command: (summary, [usage lines], [(option, text)], [(example, comment)])
+HELP = {
+    "list": ("Overview of users, groups and jump hosts in the state file.",
+             ["list"], [], [("list", "who is in which group, which host serves which groups")]),
+    "check": (("Compare the state file with the live state. Changes nothing.\n"
+              "Exit code: 0 in sync, 1 differences, 2 error (usable in scripts and monitoring)."),
+              ["check [--host NODE] [--json]"],
+              [("--host NODE", "only this node: key-server or a host name"), ("--json", "machine-readable output")],
+              [("check", "all nodes, one line each"), ("check --host sca-jump-l1", "one jump host")]),
+    "diff": ("Like check, but shows every difference in detail (file diffs, keys, users).",
+             ["diff [--host NODE] [--json]"],
+             [("--host NODE", "only this node: key-server or a host name"), ("--json", "machine-readable output")],
+             [("diff", "review before apply"), ("diff --host key-server", "only the key server")]),
+    "apply": (("Make the live state match the state file: users, keys, groups, sshd, firewall, files.\n"
+              "Shows the changes and asks first. Backups go to /root/backup/sca-manage/<time>/."),
+              ["apply [--host NODE] [--yes]"],
+              [("--host NODE", "only this node: key-server or a host name"), ("--yes", "do not ask")],
+              [("apply", "all nodes, asks before changing"), ("apply --host sca-jump-l2 --yes", "one host, no question")]),
+    "user": (("Users of the key server. A user gets SSH agent access up to their level and is allowed on\n"
+             "the jump hosts of their groups. Only edits the state file; roll out with apply."),
+             ["user list", "user show NAME", "user add NAME [--fullname TEXT] [--level N] [--groups G ...]",
+              "user set-level NAME --level N", "user set-groups NAME --groups G [G ...]", "user remove NAME",
+              "user NAME                (same as: user show NAME)"],
+             [("--level N", "0 = no agent, 1..3 = highest SCA level"), ("--groups G ...", "extra groups (customer groups)"),
+              ("--fullname TEXT", "real name, for the passwd entry")],
+             [("user show wb", "level, principals, keys, jump hosts"),
+              ('user add jd --fullname "Jane Doe" --level 2 --groups ifp', "new user (then add a key)"),
+              ("user set-level jd --level 3", ""), ("user remove jd", "removed on the next apply (home is archived)")]),
+    "key": ("SSH login keys of users (their own keys for logging in to the key server).",
+            ["key list [NAME]", "key add NAME                (then paste the key line(s))",
+             "key add NAME KEYLINE|FILE|-", "key remove NAME FINGERPRINT|COMMENT|KEYLINE",
+             "key NAME                    (same as: key list NAME)"],
+            [], [("key list", "all users, fingerprint and full key line"), ("key list wb", "one user"),
+                 ("key add jd", "asks you to paste the key; empty line ends"),
+                 ("key add jd /tmp/jd.pub", "from a file (one or more key lines)"),
+                 ("key add jd 'ssh-ed25519 AAAA... jd@laptop'", "key line as argument"),
+                 ("key add jd - < jd.pub", "from stdin"),
+                 ("key remove jd jd@laptop", "by comment; a SHA256 fingerprint also works")]),
+    "group": ("Groups. Group names become certificate principals; jump hosts admit groups.",
+              ["group list", "group show NAME", "group add NAME [--description TEXT]",
+               "group members NAME +USER|-USER ...", "group remove NAME", "group NAME               (same as: group show NAME)"],
+              [("--description TEXT", "what the group is for")],
+              [("group list", "members and jump hosts per group"), ("group add kunde-a --description 'Customer A'", ""),
+               ("group members kunde-a +wb +rw -hf", "add wb and rw, remove hf")]),
+    "host": ("Jump hosts managed over SSH as root. A host admits the members of its groups (certificate login).",
+             ["host list", "host show NAME", "host add NAME --address IP [--port N] [--groups G ...] [--listen P ...]",
+              "host set NAME [--address IP] [--port N] [--groups G ...] [--listen P ...]", "host remove NAME",
+              "host NAME                (same as: host show NAME)"],
+             [("--address IP", "address used for SSH from the key server"), ("--port N", "SSH port for that (default 22)"),
+              ("--groups G ...", "groups admitted on this host (e.g. level-1)"), ("--listen P ...", "sshd ports on the host")],
+             [("host list", "address, groups, users"), ("host add sca-jump-l4 --address 192.0.2.24 --groups kunde-a", ""),
+              ("host set sca-jump-l1 --listen 9922", "close port 22 on the next apply")]),
+    "import": ("One-time import of users, keys and groups from the live key server into a new state file.",
+               ["import [--ansible DIR] [--force]"],
+               [("--ansible DIR", "old Ansible tree (full names, removed users)"), ("--force", "overwrite an existing file")],
+               [("import", "")]),
+}
+ALIASES = {"users": "user", "keys": "key", "groups": "group", "hosts": "host"}
+ACTIONS = {"user": ["list", "show", "add", "remove", "set-level", "set-groups"], "key": ["list", "add", "remove"],
+           "group": ["list", "show", "add", "remove", "members"], "host": ["list", "show", "add", "remove", "set"]}
+
+
+def print_help(cmd: str | None = None) -> None:
+    c = _colors()
+    me = "sca-manage"
+    if cmd in HELP:
+        summary, usage, opts, examples = HELP[cmd]
+        print(f"{c['h']}{me} {cmd}{c['x']}  {c['d']}{'(alias: ' + cmd + 's)' if cmd in ACTIONS else ''}{c['x']}\n")
+        print(summary + "\n")
+        print(f"{c['b']}USAGE{c['x']}")
+        for u in usage:
+            print(f"  {c['g']}{me}{c['x']} {u}")
+        if opts:
+            print(f"\n{c['b']}OPTIONS{c['x']}")
+            for o, t in opts:
+                print(f"  {c['c']}{o:<20}{c['x']} {t}")
+        print(f"\n{c['b']}EXAMPLES{c['x']}")
+        w = max(len(e) for e, _ in examples)
+        for e, t in examples:
+            if t and w <= 46:
+                print(f"  {c['g']}{me}{c['x']} {e:<{w}}  {c['d']}# {t}{c['x']}")
+            else:
+                print(f"  {c['g']}{me}{c['x']} {e}" + (f"\n      {c['d']}# {t}{c['x']}" if t else ""))
+        return
+    print(f"""{c['h']}{me}{c['x']} — users, SSH keys, groups and jump hosts of the SCA key server, from one file
+
+{c['b']}HOW IT WORKS{c['x']}
+  The desired state is the file {c['c']}{os.environ.get('SCA_MANAGE_CONFIG', '/etc/sca/manage.toml')}{c['x']}.
+  The editing commands only change that file. Nothing happens on the hosts until {c['g']}apply{c['x']}.
+    {c['k']}1{c['x']} change     {me} user|key|group|host ...
+    {c['k']}2{c['x']} review     {me} diff
+    {c['k']}3{c['x']} roll out   {me} apply
+
+{c['b']}OVERVIEW AND ROLLOUT{c['x']}
+  {c['g']}list{c['x']}       overview: users, groups, jump hosts
+  {c['g']}check{c['x']}      is everything in sync?   (exit 0 sync, 1 differs, 2 error)
+  {c['g']}diff{c['x']}       what would change, in detail
+  {c['g']}apply{c['x']}      make the live state match (asks first, backs up changed files)
+
+{c['b']}EDITING THE STATE FILE{c['x']}   (singular or plural: user/users, key/keys, ...)
+  {c['g']}user{c['x']}       list | show | add | remove | set-level | set-groups
+  {c['g']}key{c['x']}        list | add | remove          (users' SSH login keys)
+  {c['g']}group{c['x']}      list | show | add | remove | members
+  {c['g']}host{c['x']}       list | show | add | remove | set     (jump hosts)
+  {c['g']}import{c['x']}     one-time import from the live key server
+
+{c['b']}EXAMPLES{c['x']}
+  {c['g']}{me}{c['x']} check                              {c['d']}# all in sync?{c['x']}
+  {c['g']}{me}{c['x']} users                              {c['d']}# list users{c['x']}
+  {c['g']}{me}{c['x']} user wb                            {c['d']}# details of one user{c['x']}
+  {c['g']}{me}{c['x']} keys wb                            {c['d']}# keys of one user{c['x']}
+  {c['g']}{me}{c['x']} key add jd                          {c['d']}# add a login key (paste it){c['x']}
+  {c['g']}{me}{c['x']} group members ifp +jd              {c['d']}# put jd into group ifp{c['x']}
+  {c['g']}{me}{c['x']} diff && {me} apply           {c['d']}# review, then roll out{c['x']}
+
+{c['b']}MORE HELP{c['x']}
+  {me} help COMMAND      or   {me} COMMAND -h
+  Global option: {c['c']}--config FILE{c['x']} (or $SCA_MANAGE_CONFIG). Exit codes: 0 ok, 1 differences (check/diff), 2 error.
+""")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):  # short, friendly errors instead of the argparse usage dump
+        c = _colors()
+        cmd = self.prog.split()[1] if len(self.prog.split()) > 1 else None
+        message = re.sub(r"argument cmd: invalid choice: '([^']*)'.*", r"unknown command '\1'", message)
+        print(f"{c['r']}sca-manage: {message}{c['x']}\n"
+              f"Try: {c['g']}sca-manage {'help ' + cmd if cmd else '--help'}{c['x']}", file=sys.stderr)
+        sys.exit(2)
+
+
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--node":
         return node_main(sys.argv[2])
-    ap = argparse.ArgumentParser(prog="sca-manage", description=__doc__.split("\n\n")[0].strip())
+    argv = sys.argv[1:]
+    i = 0  # index of the command word (skip --config FILE / --config=FILE)
+    while i < len(argv) and argv[i].startswith("--config"):
+        i += 1 if "=" in argv[i] else 2
+    if i < len(argv) and argv[i] in ALIASES:
+        argv[i] = ALIASES[argv[i]]
+    if i >= len(argv) or argv[i] in ("-h", "--help", "help"):
+        print_help(ALIASES.get(argv[i + 1], argv[i + 1]) if i + 1 < len(argv) else None)
+        return 0
+    ap = _Parser(prog="sca-manage", add_help=False)
     ap.add_argument("--config", default=os.environ.get("SCA_MANAGE_CONFIG", "/etc/sca/manage.toml"))
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list", help="overview of users, groups and hosts")
-    for name, hlp in (("check", "compare with the live state (exit 0 in sync, 1 differs, 2 error)"),
-                      ("diff", "like check, with details"), ("apply", "make the live state match")):
-        p = sub.add_parser(name, help=hlp)
-        p.add_argument("--host", help="only this node (key-server or a host name)")
-        p.add_argument("--json", action="store_true", help=argparse.SUPPRESS if name == "apply" else "JSON output")
+    ap.add_argument("-h", "--help", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("list", add_help=False)
+    for name in ("check", "diff", "apply"):
+        p = sub.add_parser(name, add_help=False)
+        p.add_argument("--host")
+        p.add_argument("--json", action="store_true")
         if name == "apply":
-            p.add_argument("--yes", action="store_true", help="do not ask")
-    p = sub.add_parser("user")
-    p.add_argument("action", choices=["list", "show", "add", "remove", "set-level", "set-groups"])
-    p.add_argument("name", nargs="?")
+            p.add_argument("--yes", action="store_true")
+    for name in ACTIONS:
+        p = sub.add_parser(name, add_help=False)
+        p.add_argument("action", nargs="?", default="list")
+        p.add_argument("name", nargs="?")
+    p = sub.choices["user"]
     p.add_argument("--level", type=int)
     p.add_argument("--groups", nargs="*")
     p.add_argument("--fullname")
-    p = sub.add_parser("key")
-    p.add_argument("action", choices=["list", "add", "remove"])
-    p.add_argument("name", nargs="?")
-    p.add_argument("key", nargs="?", help="add: key line or file; remove: fingerprint, comment or key line")
-    p = sub.add_parser("group")
-    p.add_argument("action", choices=["list", "show", "add", "remove", "members"])
-    p.add_argument("name", nargs="?")
-    p.add_argument("members", nargs="*", help="members: +user / -user")
+    sub.choices["key"].add_argument("key", nargs="?")
+    p = sub.choices["group"]
+    p.add_argument("members", nargs="*")
     p.add_argument("--description")
-    p = sub.add_parser("host")
-    p.add_argument("action", choices=["list", "show", "add", "remove", "set"])
-    p.add_argument("name", nargs="?")
+    p = sub.choices["host"]
     p.add_argument("--address")
     p.add_argument("--port", type=int)
     p.add_argument("--groups", nargs="*")
-    p.add_argument("--listen", nargs="*", help="sshd ports on the host (default: settings.jump_port)")
-    p = sub.add_parser("import", help="initial import from the live key server")
-    p.add_argument("--ansible", help="old Ansible tree (full names, remove_users)")
+    p.add_argument("--listen", nargs="*")
+    p = sub.add_parser("import", add_help=False)
+    p.add_argument("--ansible")
     p.add_argument("--force", action="store_true")
-    args = ap.parse_args()
+    for p in sub.choices.values():
+        p.add_argument("-h", "--help", action="store_true")
+    args = ap.parse_args(argv)
+    if args.help or not args.cmd:
+        print_help(args.cmd)
+        return 0
+    if args.cmd in ACTIONS and args.action not in ACTIONS[args.cmd]:
+        # "user wb" -> show wb, "key wb" -> list wb
+        if args.name is not None:
+            sub.choices[args.cmd].error(f"unknown action '{args.action}' for {args.cmd} "
+                                        f"(use: {', '.join(ACTIONS[args.cmd])})")
+        args.action, args.name = ("list" if args.cmd == "key" else "show"), args.action
 
     global CONFIG
     CONFIG = args.config
@@ -806,7 +998,7 @@ def main() -> int:
                    "apply": cmd_apply, "user": cmd_user, "key": cmd_key, "group": cmd_group,
                    "host": cmd_host, "import": cmd_import}[args.cmd]
         if args.cmd in ("user", "key", "group", "host") and args.action not in ("list", "show") and not args.name:
-            raise Error("name missing")
+            raise Error(f"name missing (see: sca-manage help {args.cmd})")
         rc = handler(cfg, args)
         if rc == 3:
             errors = validate(cfg)
