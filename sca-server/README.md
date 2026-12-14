@@ -405,6 +405,11 @@ systemctl daemon-reload && systemctl enable --now sca-ca-watch
 - Findings go to the journal (`journalctl -t sca-ca-watch`, priority alert) and to
   `/var/lib/sca-ca-watch/state.json`. If `/etc/sca-ca/watch-alert` exists (root-owned,
   executable), it is run with the finding on stdin: use it to send a mail or a message.
+- Once someone has checked a finding, root on the CA host acknowledges it:
+  `watch --ack SERIAL --by NAME --note TEXT` (`--list` shows all findings with id and state,
+  `--unack` takes it back; an id from `--list` picks a single finding). Acknowledgements go to
+  `/var/lib/sca-ca-watch/acks.json` and the journal; the finding stays. The status page turns red
+  only for open findings and lists acknowledged ones in grey.
 - The first start takes the certificates already in the journal as the baseline.
 - Limit: someone who is root on the CA host can stop the watch. If root on the key server
   can log in as root on the CA host, only a message that has already left the host helps.
