@@ -238,10 +238,12 @@ def ca_watch(cfg: dict) -> dict | None:
         return None
     unit, state = c.get("unit", "sca-ca-watch"), c.get("state", "/var/lib/sca-ca-watch/state.json")
     signer = c.get("signer_tag", "sca-ca-sign")
+    acks = os.path.join(os.path.dirname(state), "acks.json")  # written by `watch --ack` on the CA host
     _rc, out = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "--", c["ssh"],
-                    (f"systemctl is-active {unit}; cat {state}; echo; echo @@CERTS; "
+                    (f"systemctl is-active {unit}; cat {state}; echo; echo @@ACKS; cat {acks} 2>/dev/null; echo @@CERTS; "
                      f"journalctl -t {signer} --since -13h -o short-unix --no-pager | grep ' issued: '")], timeout=20)
     out, _, certs_out = out.partition("@@CERTS")
+    out, _, acks_out = out.partition("@@ACKS")
     first, _, rest = out.partition("\n")
     d: dict = {"active": first.strip() == "active" if first.strip() else None, "since": None, "issued": None,
                "last_issued": None, "findings": [], "certs": valid_certs(certs_out, time.time())}
@@ -254,10 +256,25 @@ def ca_watch(cfg: dict) -> dict | None:
     for k in ("since", "issued", "last_issued"):
         if isinstance(st.get(k), int) and not isinstance(st.get(k), bool):
             d[k] = st[k]
+
+    acked: dict = {}
+    try:
+        loaded = json.loads(acks_out) if acks_out.strip() else {}
+        for a in loaded.get("acks", []) if isinstance(loaded, dict) and isinstance(loaded.get("acks"), list) else []:
+            if isinstance(a, dict) and isinstance(a.get("t"), int) and isinstance(a.get("text"), str):
+                acked[(a["t"], a["text"])] = a
+    except ValueError:
+        pass
     year = time.time() - 365 * 86400
     for f in st.get("findings") if isinstance(st.get("findings"), list) else []:
         if isinstance(f, dict) and isinstance(f.get("t"), int) and isinstance(f.get("text"), str) and f["t"] >= year:
-            d["findings"].append({"t": f["t"], "text": "".join(ch if ch.isprintable() else "?" for ch in f["text"])[:160]})
+            row = {"t": f["t"], "text": "".join(ch if ch.isprintable() else "?" for ch in f["text"])[:160]}
+            a = acked.get((f["t"], f["text"]))
+            if a:  # acknowledged by a person on the CA host (watch --ack)
+                row["ack"] = {"by": "".join(ch if ch.isprintable() else "?" for ch in str(a.get("by")))[:32],
+                              "at": a["at"] if isinstance(a.get("at"), int) else None,
+                              "note": "".join(ch if ch.isprintable() else "?" for ch in str(a.get("note", "")))[:200]}
+            d["findings"].append(row)
     d["findings"] = d["findings"][-50:]
     return d
 

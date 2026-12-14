@@ -14,6 +14,14 @@ Findings go to the journal (tag sca-ca-watch, priority alert), to
 STATE_DIR/state.json (read by the status page) and, if it exists, to the
 hook ALERT_HOOK (finding text on stdin), which can send them elsewhere.
 
+A finding that a person has looked at is acknowledged (as root):
+  watch --list                                  findings with id and state
+  watch --ack SERIAL|ID --by NAME --note TEXT   acknowledge
+  watch --unack SERIAL|ID --by NAME             take it back
+SERIAL picks every finding about that certificate. The acknowledgements
+go to STATE_DIR/acks.json, which the running watch never writes, and to
+the journal. The finding itself stays in state.json.
+
 The first start takes the certificates already in the journal as the
 baseline: keys of listed accounts with allowed principals are learned, no
 findings are raised for the past.
@@ -25,6 +33,7 @@ WATCH_CONF, one account per line:  ACCOUNT PRINCIPAL [PRINCIPAL ...]
 (the most the account may get; a certificate may hold fewer).
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -43,6 +52,7 @@ SIGNER_TAG = "sca-ca-sign"
 MAX_FINDINGS = 50
 MAX_KEYS = 32  # per account
 ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+NOTE_MAX = 200
 PRINCIPAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 ISSUED_RE = re.compile(
     r"^issued: ca=(?P<ca>\S+) identity='(?P<identity>[^']*)' serial=(?P<serial>\d{1,18}) "
@@ -205,6 +215,79 @@ def entries(stream):
             yield entry
 
 
+def finding_id(f: dict) -> str:
+    return hashlib.sha256(f"{f.get('t')}\n{f.get('text')}".encode()).hexdigest()[:8]
+
+
+def read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def read_acks(state_dir: str) -> list[dict]:
+    acks = read_json(os.path.join(state_dir, "acks.json"), {"version": 1, "acks": []})
+    if not isinstance(acks, dict) or acks.get("version") != 1 or not isinstance(acks.get("acks"), list):
+        raise ValueError("acks.json has an unknown form")
+    return [a for a in acks["acks"] if isinstance(a, dict)]
+
+
+def acks_command(args) -> int:
+    """--list, --ack, --unack. Run as root by a person, never by the service."""
+    state = read_json(os.path.join(args.state_dir, "state.json"), {})
+    findings = [f for f in (state.get("findings") if isinstance(state, dict) else None) or []
+                if isinstance(f, dict) and isinstance(f.get("t"), int) and isinstance(f.get("text"), str)]
+    acks = read_acks(args.state_dir)
+    acked = {(a.get("t"), a.get("text")): a for a in acks}
+    if args.list:
+        for f in findings:
+            a = acked.get((f["t"], f["text"]))
+            seen = f"acked by {a.get('by')} {time.strftime('%Y-%m-%d %H:%M', time.localtime(a.get('at', 0)))}" \
+                if a else "OPEN"
+            print(f"{finding_id(f)}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(f['t']))}  {seen:30}  {f['text']}")
+        if not findings:
+            print("no findings")
+        return 0
+    which = args.ack or args.unack
+    if not args.by or not ACCOUNT_RE.match(args.by):
+        print("--by NAME is needed (who looked at it)", file=sys.stderr)
+        return 2
+    if args.ack:
+        note = " ".join((args.note or "").split())
+        if not note or len(note) > NOTE_MAX or not note.isprintable():
+            print(f"--note TEXT is needed (what was found out; 1-{NOTE_MAX} printable characters)", file=sys.stderr)
+            return 2
+    if which.isdigit():
+        picked = [f for f in findings if f["text"].startswith(f"serial {which}: ")]
+    else:
+        picked = [f for f in findings if finding_id(f) == which]
+    if not picked:
+        print(f"no finding with serial or id {which!r}; see --list", file=sys.stderr)
+        return 1
+    now = int(time.time())
+    syslog.openlog("sca-ca-watch", syslog.LOG_PID, syslog.LOG_AUTH)
+    for f in picked:
+        key = (f["t"], f["text"])
+        if args.ack:
+            acked[key] = {"t": f["t"], "text": f["text"], "by": args.by, "at": now, "note": note}
+            log(f"finding acknowledged by {args.by}: {f['text']} -- {note}")
+            print(f"acknowledged: {f['text']}")
+        elif acked.pop(key, None):
+            log(f"acknowledgement taken back by {args.by}: {f['text']}")
+            print(f"taken back: {f['text']}")
+        else:
+            print(f"was not acknowledged: {f['text']}")
+    path = os.path.join(args.state_dir, "acks.json")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.realpath(path)), prefix=".acks.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "acks": list(acked.values())}, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, os.path.realpath(path))
+    return 0
+
+
 def main() -> int:
     global quiet
     p = argparse.ArgumentParser(description="Compare the certificates the SCA signer issued with watch.conf.")
@@ -213,7 +296,20 @@ def main() -> int:
     p.add_argument("--hook", default=ALERT_HOOK)
     p.add_argument("--stdin", action="store_true", help="read journal entries (JSON lines) from stdin and stop (tests)")
     p.add_argument("--baseline-stdin", action="store_true", help="with --stdin: treat the input as the past")
+    p.add_argument("--list", action="store_true", help="list the findings with id and whether they are acknowledged")
+    p.add_argument("--ack", metavar="SERIAL|ID", help="acknowledge the findings of a certificate serial, or one by id")
+    p.add_argument("--unack", metavar="SERIAL|ID", help="take an acknowledgement back")
+    p.add_argument("--by", metavar="NAME", help="with --ack/--unack: who looked at the finding")
+    p.add_argument("--note", metavar="TEXT", help="with --ack: what was found out")
     args = p.parse_args()
+    if sum(map(bool, (args.list, args.ack, args.unack))) > 1:
+        p.error("use one of --list, --ack, --unack")
+    if args.list or args.ack or args.unack:
+        try:
+            return acks_command(args)
+        except (OSError, ValueError) as e:
+            print(f"cannot do it: {e}", file=sys.stderr)
+            return 2
     quiet = args.stdin
     if not quiet:
         syslog.openlog("sca-ca-watch", syslog.LOG_PID, syslog.LOG_AUTH)

@@ -6,7 +6,8 @@ A static status page for an SCA key server: a collector writes `status.json` eve
 What it shows: SSH agent key counts per level (YubiKey, vTPM, mux), key server units and health,
 remote hosts (uptime, kernel, failed and watched units, reboot needed, time sync), TCP reachability,
 the certificate broker (issued/errors in 24 h, CA backend unit), the findings of the CA watch
-(optional; also listed on `ca-watch.html`), `sca-manage check` drift, and users
+(optional; also listed on `ca-watch.html`; only open findings turn it red, findings acknowledged
+with `watch --ack` on the CA host stay listed in grey), `sca-manage check` drift, and users
 (online sessions, last login, recent logins with certificate or key).
 
 What it never shows: key material, key comments (yubikey-agent puts the card serial there),

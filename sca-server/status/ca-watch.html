@@ -47,7 +47,7 @@ td.none { color: var(--dim); }
 p.note { color: var(--dim); font-size: .9rem; margin: 10px 0 0; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 td.nw { white-space: nowrap; }
-.c-ok { color: var(--okc); } .c-soon { color: var(--warnc); } .c-dim { color: var(--dim); }
+.c-ok { color: var(--okc); } .c-soon { color: var(--warnc); } .c-dim { color: var(--dim); } .c-crit { color: var(--critc); }
 .h2sub { font-weight: 400; color: var(--dim); font-size: .85rem; margin-left: 12px; }
 td.pr { font-size: .88rem; }
 </style>
@@ -74,8 +74,10 @@ td.pr { font-size: .88rem; }
       <p class="note">From the signer's log on the CA host: certificates still valid, and those that ended less than 30 minutes ago. A certificate cannot be revoked here; it ends at "valid until".</p>
     </section>
     <section class="wide"><h2>Findings (last year, newest first)</h2>
-      <table><thead><tr><th>When</th><th>Finding</th></tr></thead><tbody id="rows"></tbody></table>
-      <p class="note">Reported: a certificate the CA signed that does not fit the list kept on the CA host: an unknown account, a principal the account may not get, or a key not seen before for the account (once per key).</p>
+      <table><thead><tr><th>When</th><th>Finding</th><th>Acknowledged</th></tr></thead><tbody id="rows"></tbody></table>
+      <p class="note">Reported: a certificate the CA signed that does not fit the list kept on the CA host: an unknown account, a principal the account may not get, or a key not seen before for the account (once per key). Once someone has checked a finding, root on the CA host
+        acknowledges it: <code>watch --ack SERIAL --by NAME --note TEXT</code> (<code>--list</code> shows all, <code>--unack</code> takes it back).
+        Acknowledged findings stay listed in grey and no longer turn the status red.</p>
     </section>
   </div>
 </div>
@@ -88,9 +90,10 @@ function show(d) {
   $("stamp").textContent = fmt(d.generated);
   if (!d.ca_watch) { state("warn", "Not set up", "add [ca_watch] to the collector's status.toml"); return; }
   var w = d.ca_watch;
-  var n = w.findings.length;
-  if (n) state("crit", n + (n === 1 ? " finding" : " findings"), "look at each one below");
+  var n = w.findings.length, open = w.findings.filter(function (f) { return !f.ack; }).length;
+  if (open) state("crit", open + (open === 1 ? " open finding" : " open findings"), "look at each one below, then acknowledge it");
   else if (w.active !== true) state("warn", "Not running", "the watch is stopped or the CA host could not be asked");
+  else if (n) state("ok", "No open findings", n + " acknowledged, see below");
   else state("ok", "No findings", "every certificate fitted the list");
   $("f-active").textContent = w.active === true ? "running" : w.active === false ? "not running" : "unknown";
   $("f-since").textContent = fmt(w.since);
@@ -98,11 +101,13 @@ function show(d) {
   $("f-last").textContent = fmt(w.last_issued);
   var rows = $("rows"); rows.replaceChildren();
   for (var i = n - 1; i >= 0; i--) {
-    var tr = document.createElement("tr"), a = document.createElement("td"), b = document.createElement("td");
-    a.className = "t"; a.textContent = fmt(w.findings[i].t); b.textContent = w.findings[i].text;
-    tr.append(a, b); rows.append(tr);
+    var f = w.findings[i], tr = document.createElement("tr"), a = document.createElement("td"), b = document.createElement("td"), k = document.createElement("td");
+    a.className = "t"; a.textContent = fmt(f.t); b.textContent = f.text;
+    if (f.ack) { tr.className = "c-dim"; k.textContent = f.ack.by + ", " + fmt(f.ack.at) + (f.ack.note ? ": " + f.ack.note : ""); }
+    else { b.className = "c-crit"; k.textContent = "open"; }
+    tr.append(a, b, k); rows.append(tr);
   }
-  if (!n) { var e = document.createElement("tr"), c = document.createElement("td"); c.colSpan = 2; c.className = "none"; c.textContent = "None."; e.append(c); rows.append(e); }
+  if (!n) { var e = document.createElement("tr"), c = document.createElement("td"); c.colSpan = 3; c.className = "none"; c.textContent = "None."; e.append(c); rows.append(e); }
 }
 function left(s) {
   var m = Math.round(Math.abs(s) / 60), t = m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
