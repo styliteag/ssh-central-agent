@@ -11,6 +11,7 @@ from multiprocessing.connection import Connection
 from typing import Dict, Iterator, Optional
 
 from . import agentmux
+from .certificate import cert_file
 from .logging_utils import (
     log_info, log_warn, log_debug, log_success
 )
@@ -24,7 +25,8 @@ def _run_detached_mux(
     alternate_sock: str,
     log_level: int,
     log_signs: bool = False,
-    sign_marks: tuple[str, ...] = ()
+    sign_marks: tuple[str, ...] = (),
+    cert_file: Optional[str] = None
 ) -> None:
     """
     Entry point of the multiplexer child process.
@@ -40,7 +42,7 @@ def _run_detached_mux(
             pass
 
     agentmux.run_agentmux(ready_pipeout, watch_pid, primary_sock, alternate_sock, log_level,
-                          log_signs=log_signs, sign_marks=sign_marks)
+                          log_signs=log_signs, sign_marks=sign_marks, cert_file=cert_file)
 
 
 @contextlib.contextmanager
@@ -143,10 +145,14 @@ def setup_python_multiplexer(
         watch_pid = os.getpid()
     log_debug(f"Multiplexer lives as long as PID {watch_pid}")
 
+    # The mux offers the SSH certificate with its key, also to a forwarded agent (ssh -A)
+    cert = cert_file()
+    cert_path = str(cert) if cert else None
+
     mux_process = multiprocessing.Process(
         target=_run_detached_mux,
         args=(ready_pipeout, watch_pid, expanded_primary, expanded_alternate, log_level, log_signs,
-              sign_marks),
+              sign_marks, cert_path),
         daemon=True
     )
     # In -e mode the calling shell is not the place for the multiplexer log

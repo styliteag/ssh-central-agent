@@ -113,13 +113,13 @@ def setup_logging(name, level=logging.DEBUG):
 
 def run_agentmux(ready_pipeout, parent_pid, upstream_socket,
                  alternative_socket, log_level=None, log_signs: bool = False,
-                 sign_marks: Sequence[str] | None = None):
+                 sign_marks: Sequence[str] | None = None, cert_file: str | None = None):
     """Initialize logging in child process, then start the mux."""
     if log_level is None:
         log_level = logging.INFO
     setup_logging("sshagentmux", log_level)
     start_agent_mux(ready_pipeout, parent_pid, upstream_socket, alternative_socket,
-                    log_signs=log_signs, sign_marks=sign_marks)
+                    log_signs=log_signs, sign_marks=sign_marks, cert_file=cert_file)
 
 
 # SSH agent protocol reply codes used by the multiplexer
@@ -723,6 +723,65 @@ def _certificate_key_id(blob: bytes) -> str:
     return _printable(key_id)
 
 
+def _certificate_parts(blob: bytes) -> tuple[bytes, int, int] | None:
+    """
+    (plain key blob, valid after, valid before) of an OpenSSH user certificate
+    blob; None when it is not one.
+    """
+    try:
+        key_type, offset = _ssh_string(blob, 0)
+        name = key_type.decode('ascii', 'replace')
+        base = name.removesuffix(CERT_SUFFIX)
+        fields = CERT_KEY_FIELDS.get(base)
+        if not name.endswith(CERT_SUFFIX) or fields is None:
+            return None
+        _, offset = _ssh_string(blob, offset)  # nonce
+        start = offset
+        for _ in range(fields):
+            _, offset = _ssh_string(blob, offset)
+        # The plain key: its type name, then the same fields
+        plain = struct.pack('> I', len(base)) + base.encode('ascii') + bytes(blob[start:offset])
+        if offset + 12 > len(blob):
+            return None
+        cert_type = struct.unpack_from('> I', blob, offset + 8)[0]  # behind the serial
+        _, offset = _ssh_string(blob, offset + 12)  # key ID
+        _, offset = _ssh_string(blob, offset)  # principals
+        if offset + 16 > len(blob):
+            return None
+        valid_after, valid_before = struct.unpack_from('> Q Q', blob, offset)
+    except ValueError:
+        return None
+    if cert_type != 1:  # user certificates only
+        return None
+    return plain, valid_after, valid_before
+
+
+def _read_certificates(path: str) -> list[bytes]:
+    """Certificate blobs of an OpenSSH public key file, one per line; [] if unreadable."""
+    try:
+        with open(path, encoding='ascii', errors='replace') as f:
+            text = f.read(64 * 1024)
+    except OSError:
+        return []
+    blobs = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 2 or not fields[0].endswith(CERT_SUFFIX):
+            continue
+        try:
+            blobs.append(base64.b64decode(fields[1], validate=True))
+        except ValueError:
+            continue
+    return blobs
+
+
+def _sign_request(key_blob: bytes, data: bytes, flags: int) -> bytes:
+    """An SSH2_AGENTC_SIGN_REQUEST message (with its length) for key_blob."""
+    body = (struct.pack('> B I', 13, len(key_blob)) + key_blob
+            + struct.pack('> I', len(data)) + data + struct.pack('> I', flags))
+    return struct.pack('> I', len(body)) + body
+
+
 def describe_sign_data(data: bytes) -> str:
     """
     What a sign request is for, read from the data to be signed: a login
@@ -764,6 +823,7 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
     def setup(self) -> None:
         self._identity_map = {}
         self._keys_cache = {}  # Cache key info for sign requests
+        self._cert_keys = {}  # certificate blob (hex) -> the plain key blob it certifies
         self.peer_pid = 0
         self.peer = self._peer_description()
 
@@ -905,6 +965,10 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
         LOG.debug("Sign: %s key from %s agent%s%s", key_desc, agent.label,
                   user_info, " [{}]".format(",".join(flag_names)) if flag_names else "")
 
+        plain_blob = self._cert_keys.get(hex_blob)
+        if plain_blob is not None:
+            # A certificate this mux adds: the agent signs with the key it certifies
+            request = _sign_request(plain_blob, data, flags)
         response = agent.forward_request(request)
 
         success = len(response) > 4 and response[4] != AGENT_FAILURE
@@ -969,9 +1033,37 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
                 count += 1
             counts.append((agent.label, count))
 
+        identities = self._add_certificates(identities, identity_map)
         self._identity_map = identity_map
         self._log_summary(len(identities), counts)
         return self._build_identities_answer(identities)
+
+    def _add_certificates(self, identities: list, identity_map: dict) -> list:
+        """
+        Put each valid certificate of the server's cert_file whose key an agent
+        holds at the top of the list, so ssh (and a forwarded agent) offers it
+        first. The agent that holds the key signs for it.
+        """
+        certificates = {plain.hex(): cert for cert, plain in self.server.certificates()}
+        self._cert_keys = {}
+        if not certificates:
+            return identities
+        offered = []
+        for key_blob, key_comment in identities:
+            hex_blob = bytes(key_blob).hex()
+            cert = certificates.get(hex_blob)
+            if cert is not None and cert.hex() not in identity_map:
+                cert_hex = cert.hex()
+                agent = identity_map[hex_blob]
+                identity_map[cert_hex] = agent
+                self._cert_keys[cert_hex] = bytes(key_blob)
+                key_info = dict(self._keys_cache.get(hex_blob, {}))
+                key_info["key_type"] = "{} certificate".format(key_info.get("key_type", "key"))
+                self._keys_cache[cert_hex] = key_info
+                key_id = _certificate_key_id(cert)
+                self._log_new_key(cert_hex, dict(key_info, comment=key_id), agent)
+                offered.append((cert, key_id.encode('utf-8') or key_comment))
+        return offered + identities
 
     def _log_new_key(self, hex_blob: str, key_info: dict,
                      agent: "UpstreamSocketThread") -> None:
@@ -1039,7 +1131,8 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
                  timeout: float | None = None,
                  list_timeout: float | None = None,
                  log_signs: bool = False,
-                 sign_marks: Sequence[str] | None = None) -> None:
+                 sign_marks: Sequence[str] | None = None,
+                 cert_file: str | None = None) -> None:
         if not agent_socks:
             raise ValueError("at least one upstream agent socket is required")
         # XXX BaseServer is an old style class, so we need to explicitly call
@@ -1071,6 +1164,31 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
         # (mark, key blob) -> number: the same key keeps its number (L1 L1 L2 L1)
         self.sign_key_numbers: dict[tuple[str, str], int] = {}
         self.sign_counts: dict[str, int] = {}
+        # Certificate file (client only): its valid user certificates are offered with their keys
+        self.cert_file = cert_file
+        self._cert_cache: tuple[tuple[int, int] | None, list[tuple[bytes, bytes, int, int]]] = \
+            (None, [])
+
+    def certificates(self) -> list[tuple[bytes, bytes]]:
+        """(certificate blob, plain key blob) of each certificate in cert_file valid now."""
+        if not self.cert_file:
+            return []
+        try:
+            st = os.stat(self.cert_file)
+        except OSError:
+            return []
+        stamp = (st.st_mtime_ns, st.st_size)
+        with self.state_lock:
+            cached_stamp, parsed = self._cert_cache
+            if cached_stamp != stamp:
+                parsed = []
+                for blob in _read_certificates(self.cert_file):
+                    parts = _certificate_parts(blob)
+                    if parts:
+                        parsed.append((blob, *parts))
+                self._cert_cache = (stamp, parsed)
+        now = time.time()
+        return [(blob, plain) for blob, plain, after, before in parsed if after <= now < before]
 
     def mark_sign(self, agent: "UpstreamSocketThread", hex_blob: str) -> None:
         """Write the mark of agent and key (R1, L1, R2, ...) to stderr, no newline."""
@@ -1134,7 +1252,8 @@ def _install_exit_signals() -> None:
 
 def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
                     alternative_socket, log_signs: bool = False,
-                    sign_marks: Sequence[str] | None = None):
+                    sign_marks: Sequence[str] | None = None,
+                    cert_file: str | None = None):
     # generate unique socket path
     if sys.platform == "win32":
         # On Windows, use a named pipe or TCP socket
@@ -1167,7 +1286,7 @@ def start_agent_mux(ready_pipeout, parent_pid, upstream_socket,
         raise NotImplementedError("Windows server support requires additional implementation")
 
     server = AgentMultiplexer(sock_path, upstream_socket, alternative_socket,
-                              log_signs=log_signs, sign_marks=sign_marks)
+                              log_signs=log_signs, sign_marks=sign_marks, cert_file=cert_file)
     server.log_peer_command = log_signs
 
     # Let parent know the socket is ready

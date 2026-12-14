@@ -138,7 +138,11 @@ file is older than 6 h, and in `--wait` mode (failed attempts at most every
 `CERT_RETRY_SECONDS`). Failures only log. `SCA_CERT_FILE` / `sca_cert_file` sets the path
 (default `~/.ssh/scadev-cert.pub`, `none` disables). `config_match` sets `CertificateFile`
 for `Match tagged sca-host` and, when `my_ssh_key` is set, `IdentityFile`, because ssh needs
-the private key of the certified key (from the agent or the file). Server side:
+the private key of the certified key (from the agent or the file). The multiplexer
+(`AgentMultiplexer(cert_file=…)`, `sshagentmux.py --cert-file`) reads the file when it
+changes and lists first each valid user certificate whose key an agent holds; a sign
+request for the certificate goes to that key's agent as a request for the plain key. So the
+certificate also reaches a forwarded agent, for keys that are no file (1Password). Server side:
 `sca-server/README.md`.
 
 ### Adding a New Host

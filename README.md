@@ -347,6 +347,10 @@ reuses a connection, and in `--wait` mode. Its principals are your groups on the
 so a target can trust a group (`cert-authority,principals="customer-a" …`) instead of keys.
 
 The SCA hosts use it through `CertificateFile` in `config_match` (ssh ignores a missing file).
+The multiplexer also offers it as an agent identity, first in the list, so
+`ssh-add -l` shows a `-CERT` line and a forwarded agent (`ssh -A`) carries it to the next hop.
+This works for keys in any agent (1Password, YubiKey): the agent that holds the key signs for
+the certificate. An expired certificate is no longer offered; a renewed one replaces it.
 Failures only log a warning; the level keys keep working.
 
 ```bash

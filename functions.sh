@@ -1062,17 +1062,21 @@ setup_python_multiplexer() {
         sign_marks_arg="--sign-marks RL"
     fi
 
+    # The multiplexer offers the SSH certificate with its key, also to a forwarded agent (ssh -A)
+    local cert_f
+    cert_f=$(cert_file_path) || cert_f=""
+
     if [ "$REVERSE" == "1" ] && [ -S "$ORG_SSH_AUTH_SOCK" ]; then
         log_info "Reversing the order of the agents"
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
         # Local agent first (primary), remote agent as --socket
         # shellcheck disable=SC1054,SC1009,SC1056,SC1072,SC1073
         [ -n "$sign_marks_arg" ] && sign_marks_arg="--sign-marks LR"
-        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg $sign_marks_arg)"
+        eval "$(SSH_AUTH_SOCK="${ORG_SSH_AUTH_SOCK}" $PLAYBOOK_DIR/sshagentmux.py --socket "${SCA_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg $sign_marks_arg ${cert_f:+--cert-file "$cert_f"})"
     else
         # Set SSH_AUTH_SOCK to remote agent (primary)
         SSH_AUTH_SOCK=$SCA_SSH_AUTH_SOCK
-        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg $sign_marks_arg)"
+        eval "$($PLAYBOOK_DIR/sshagentmux.py --socket "${ORG_SSH_AUTH_SOCK}" --envname OMUX_ $log_signs_arg $sign_marks_arg ${cert_f:+--cert-file "$cert_f"})"
     fi
     log_info "Python multiplexer started (PID: $OMUX_SSH_AGENT_PID)"
 }
