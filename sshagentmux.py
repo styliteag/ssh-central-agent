@@ -684,11 +684,23 @@ def daemonize(target=None, pidfile=None, stdin='/dev/null', stdout='/dev/null',
 
 # Public key fields in a certificate blob, between the nonce and the serial
 CERT_SUFFIX = "-cert-v01@openssh.com"
+# Hybrid post-quantum certificates are named "<key type>-cert" (OpenSSH 10.6)
+CERT_SUFFIX_SHORT = "-cert"
 CERT_KEY_FIELDS = {
     "ssh-rsa": 2, "ssh-dss": 4, "ssh-ed25519": 1,
     "ecdsa-sha2-nistp256": 2, "ecdsa-sha2-nistp384": 2, "ecdsa-sha2-nistp521": 2,
     "sk-ssh-ed25519@openssh.com": 2, "sk-ecdsa-sha2-nistp256@openssh.com": 3,
+    "ssh-mldsa44-ed25519": 1,  # one string: ML-DSA-44 key, then the Ed25519 key
 }
+
+
+def _cert_base_type(name: str) -> str | None:
+    """Key type certified by a certificate type name; None if it is no known certificate."""
+    for suffix in (CERT_SUFFIX, CERT_SUFFIX_SHORT):
+        base = name.removesuffix(suffix)
+        if base != name and base in CERT_KEY_FIELDS:
+            return base
+    return None
 SSH_MSG_USERAUTH_REQUEST = 50
 
 
@@ -713,9 +725,10 @@ def _certificate_key_id(blob: bytes) -> str:
     try:
         key_type, offset = _ssh_string(blob, 0)
         name = key_type.decode('ascii', 'replace')
-        fields = CERT_KEY_FIELDS.get(name.removesuffix(CERT_SUFFIX))
-        if not name.endswith(CERT_SUFFIX) or fields is None:
+        base = _cert_base_type(name)
+        if base is None:
             return ""
+        fields = CERT_KEY_FIELDS[base]
         for _ in range(1 + fields):  # nonce, then the public key
             _, offset = _ssh_string(blob, offset)
         key_id, _ = _ssh_string(blob, offset + 12)  # behind serial and type
@@ -732,10 +745,10 @@ def _certificate_parts(blob: bytes) -> tuple[bytes, int, int] | None:
     try:
         key_type, offset = _ssh_string(blob, 0)
         name = key_type.decode('ascii', 'replace')
-        base = name.removesuffix(CERT_SUFFIX)
-        fields = CERT_KEY_FIELDS.get(base)
-        if not name.endswith(CERT_SUFFIX) or fields is None:
+        base = _cert_base_type(name)
+        if base is None:
             return None
+        fields = CERT_KEY_FIELDS[base]
         _, offset = _ssh_string(blob, offset)  # nonce
         start = offset
         for _ in range(fields):
@@ -767,7 +780,7 @@ def _read_certificates(path: str) -> list[bytes]:
     blobs = []
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) < 2 or not fields[0].endswith(CERT_SUFFIX):
+        if len(fields) < 2 or _cert_base_type(fields[0]) is None:
             continue
         try:
             blobs.append(base64.b64decode(fields[1], validate=True))
@@ -876,7 +889,7 @@ def describe_sign_data(data: bytes, host_names: "KnownHostNames | None" = None) 
     if not method.startswith(b"publickey"):
         return ""
     text = "login as {}".format(_printable(user))
-    if algorithm.endswith(CERT_SUFFIX.encode()):
+    if algorithm.endswith((CERT_SUFFIX.encode(), CERT_SUFFIX_SHORT.encode())):
         key_id = _certificate_key_id(public_key)
         text += ' with certificate "{}"'.format(key_id) if key_id else " with certificate"
     if method == b"publickey-hostbound-v00@openssh.com":
