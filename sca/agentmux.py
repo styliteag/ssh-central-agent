@@ -795,6 +795,25 @@ def _sign_request(key_blob: bytes, data: bytes, flags: int) -> bytes:
     return struct.pack('> I', len(body)) + body
 
 
+def signs_certificate_login(data: bytes) -> bool:
+    """
+    True when data is a login (userauth request) with a certificate. ssh signs
+    for a CertificateFile certificate with the plain key, so only the data tells.
+    """
+    try:
+        _session_id, offset = _ssh_string(data, 0)
+        if data[offset] != SSH_MSG_USERAUTH_REQUEST:
+            return False
+        _user, offset = _ssh_string(data, offset + 1)
+        _service, offset = _ssh_string(data, offset)
+        method, offset = _ssh_string(data, offset)
+        algorithm, _ = _ssh_string(data, offset + 1)  # behind the signature flag
+    except (ValueError, IndexError):
+        return False
+    return method.startswith(b"publickey") and \
+        algorithm.endswith((CERT_SUFFIX.encode(), CERT_SUFFIX_SHORT.encode()))
+
+
 def describe_sign_data(data: bytes) -> str:
     """
     What a sign request is for, read from the data to be signed: a login
@@ -993,7 +1012,13 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
             LOG.warning("SSH sign failed for %s key from %s agent",
                         key_info.get("key_type", "unknown"), agent.label)
         if success:
-            self.server.mark_sign(agent, hex_blob)
+            # A certificate the mux adds carries the mark of the key it certifies, plus "s";
+            # so does a login with a CertificateFile certificate (ssh sends the plain key)
+            is_cert = plain_blob is not None or \
+                _ssh_string(key_blob, 0)[0].endswith(CERT_SUFFIX.encode()) or \
+                signs_certificate_login(data)
+            self.server.mark_sign(agent, plain_blob.hex() if plain_blob is not None else hex_blob,
+                                  cert=is_cert)
         return response
 
     def _sign_context(self, data: bytes) -> str:
@@ -1029,6 +1054,8 @@ class AgentMultiplexerRequestHandler(BaseAgentRequestHandler):
             except (struct.error, ValueError) as e:
                 LOG.warning("Agent %s sent a malformed key list: %s", agent.label, e)
                 identities_list = []
+            self.server.note_key_positions(
+                agent, [bytes(key_blob).hex() for key_blob, _ in identities_list])
 
             count = 0
             for key_blob, key_comment in identities_list:
@@ -1174,9 +1201,9 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
         # Short mark per agent (e.g. "R", "L"): each sign writes mark + key number to stderr
         self.sign_marks = {agent: mark for agent, mark in zip(self._agents, sign_marks or ())
                            if mark}
-        # (mark, key blob) -> number: the same key keeps its number (L1 L1 L2 L1)
+        # (mark, key blob) -> number: the key's place in its agent's key list (L2 = second
+        # key of ssh-add -l on the local agent), so sca's key listing can show the same marks
         self.sign_key_numbers: dict[tuple[str, str], int] = {}
-        self.sign_counts: dict[str, int] = {}
         # Certificate file (client only): its valid user certificates are offered with their keys
         self.cert_file = cert_file
         self._cert_cache: tuple[tuple[int, int] | None, list[tuple[bytes, bytes, int, int]]] = \
@@ -1203,19 +1230,32 @@ class AgentMultiplexer(socketserver.ThreadingUnixStreamServer):
         now = time.time()
         return [(blob, plain) for blob, plain, after, before in parsed if after <= now < before]
 
-    def mark_sign(self, agent: "UpstreamSocketThread", hex_blob: str) -> None:
-        """Write the mark of agent and key (R1, L1, R2, ...) to stderr, no newline."""
+    def note_key_positions(self, agent: "UpstreamSocketThread", hex_blobs: list[str]) -> None:
+        """Number the keys of agent's key list for its sign marks: first key 1, second 2, ..."""
+        mark = self.sign_marks.get(agent)
+        if not mark:
+            return
+        with self.state_lock:
+            for number, hex_blob in enumerate(hex_blobs, 1):
+                self.sign_key_numbers[(mark, hex_blob)] = number
+
+    def mark_sign(self, agent: "UpstreamSocketThread", hex_blob: str, cert: bool = False) -> None:
+        """Write the mark of agent and key (R1, L1, R2, ...) to stderr, no newline.
+
+        A signature for a certificate gets an "s" (signed key): L2s.
+        """
         mark = self.sign_marks.get(agent)
         if not mark:
             return
         with self.state_lock:
             number = self.sign_key_numbers.get((mark, hex_blob))
             if number is None:
-                number = self.sign_counts.get(mark, 0) + 1
-                self.sign_counts[mark] = number
+                # Not in a key list seen so far: the next number after the known ones
+                number = 1 + max((n for (m, _), n in self.sign_key_numbers.items() if m == mark),
+                                 default=0)
                 self.sign_key_numbers[(mark, hex_blob)] = number
         try:
-            sys.stderr.write(f"{mark}{number}")
+            sys.stderr.write(f"{mark}{number}{'s' if cert else ''}")
             sys.stderr.flush()
         except (OSError, ValueError):
             pass

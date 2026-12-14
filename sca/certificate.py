@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .agent import find_identity_file
+from .keymarks import KeyMarks, mark_of
 from .logging_utils import Colors, _colorize, log_debug, log_info, log_success, log_warn
 from .platform_utils import expand_path
 
@@ -230,11 +231,28 @@ def _cert_info(path: Path) -> dict[str, str | list[str]]:
             info["valid_to"] = span.rsplit(" to ", 1)[1].strip()
         elif text.startswith("Principals:"):
             in_principals = True
+    real_key = _real_key(path)
+    if real_key:
+        info["key"] = real_key
     return info
 
 
-def show_certificate() -> None:
-    """Print a prominent summary of the current SSH certificate (or that there is none)."""
+def _real_key(path: Path) -> str:
+    """The certified key as ssh-add -l shows it: "4096 SHA256:… comment (RSA)"; "" if unknown."""
+    try:
+        out = subprocess.run(["ssh-keygen", "-l", "-f", str(path)], capture_output=True,
+                             text=True, timeout=10, check=False).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    # The certificate file keeps the comment of the key it was made from; drop "-CERT"
+    return out.splitlines()[0].replace("-CERT)", ")") if out else ""
+
+
+def show_certificate(marks: KeyMarks | None = None) -> None:
+    """Print a prominent summary of the current SSH certificate (or that there is none).
+
+    marks (from keymarks.key_marks) adds the sign mark of the certificate: R1s, L2s, ...
+    """
     path = cert_file()
     if path is None:
         return
@@ -258,10 +276,15 @@ def show_certificate() -> None:
         color = Colors.GREEN if left > 3600 else Colors.YELLOW
         state = _colorize(f"valid for {hours}h {minutes:02d}m", color, bold=True)
     principals = ", ".join(info.get("principals", [])) or "-"  # type: ignore[arg-type]
+    key = str(info.get("key", "?"))
+    mark = mark_of(marks, key)
+    if mark:
+        mark += "s"  # what a signature for this certificate shows
+        key = f"{_colorize(mark, Colors.BLUE, bold=True)}  {key}"
     print(f"{_colorize('┌', Colors.CYAN)} {head}  {state}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   principals  {_colorize(principals, Colors.CYAN, bold=True)}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   valid       {info.get('valid_from', '?')} -> {info['valid_to']}", file=sys.stderr, flush=True)
-    print(f"{_colorize('│', Colors.CYAN)}   key         {info.get('key', '?')}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   key         {key}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   serial      {info.get('serial', '?')}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   key ID      {info.get('key_id', '?')}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   signed by   CA {info.get('ca', '?')}", file=sys.stderr, flush=True)

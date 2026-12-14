@@ -735,9 +735,51 @@ ensure_certificate() {
     return 0
 }
 
-# show_certificate: prominent summary of the current SSH certificate (or that there is none)
+# key_marks <local agent socket>: "fingerprint cert mark" for each key of the remote and the
+# local agent, numbered as the multiplexer's sign marks number them (R1, L2, ...: place in
+# that agent's ssh-add -l). A key in both agents keeps the mark of the agent asked first.
+# Twin of sca/keymarks.py.
+key_marks() {
+    local local_sock="$1" order="R L" m sock
+    [ -n "$local_sock" ] && [ -e "$local_sock" ] || return 0
+    [ "$REVERSE" == "1" ] && order="L R"
+    for m in $order; do
+        if [ "$m" = R ]; then sock=$SCA_SSH_AUTH_SOCK; else sock=$local_sock; fi
+        SSH_AUTH_SOCK="$sock" ssh-add -l 2>/dev/null |
+            awk -v m="$m" '$2 ~ /^SHA256:/ { print $2, ($NF ~ /-CERT\)$/ ? 1 : 0), m NR }'
+    done
+}
+
+# mark_of <key_marks output> <ssh-add -l line>: the mark of that key, empty if unknown.
+# A certificate gets an "s" (signed key): L2s. One only the multiplexer offers
+# carries the mark of the key it certifies.
+mark_of() {
+    [ -n "$1" ] || return 0
+    printf '%s\n' "$1" | awk -v line="$2" '
+        BEGIN { n = split(line, f, " "); fp = f[2]; cert = (f[n] ~ /-CERT\)$/) ? 1 : 0 }
+        $1 == fp && $2 == cert && !exact { exact = $3 }
+        $1 == fp && $2 == 0 && !plain { plain = $3 }
+        END { m = exact ? exact : plain; print (m && cert ? m "s" : m) }'
+}
+
+# log_agent_keys <socket> <key_marks output>: the keys of an agent, each with its mark
+log_agent_keys() {
+    local line mark h r
+    h=$(color_stderr setaf 4)$(color_stderr bold); r=$(color_stderr sgr0)
+    SSH_AUTH_SOCK=$1 ssh-add -l 2>&1 | while IFS= read -r line; do
+        if [ -n "$2" ]; then
+            mark=$(mark_of "$2" "$line")
+            log_info "${h}$(printf '%-4s' "$mark")${r}$(color_stderr setaf 4) $line"
+        else
+            log_info "$line"
+        fi
+    done
+}
+
+# show_certificate [key_marks output]: prominent summary of the current SSH certificate
+# (or that there is none); the marks add the sign mark of the certified key
 show_certificate() {
-    local f info to now end left state c b r
+    local f info realkey mark to now end left state c b r
     f=$(cert_file_path) || return 0
     c=$(color_stderr setaf 6); b=$(color_stderr bold); r=$(color_stderr sgr0)
     if [ ! -f "$f" ]; then
@@ -754,6 +796,11 @@ show_certificate() {
         p && /:/ { p = 0 }
         p && NF { gsub(/^[[:space:]]+/, ""); list = list (list ? ", " : "") $0 }
         END { print "principals=" list }')
+    # The certified key as ssh-add -l shows it (bits, fingerprint, comment of the original key)
+    realkey=$(ssh-keygen -l -f "$f" 2>/dev/null | head -n 1 | sed 's/-CERT)$/)/')
+    [ -n "$realkey" ] && info=$(printf '%s\n' "$info" | sed '/^key=/d'; echo "key=$realkey")
+    mark=$(mark_of "${1:-}" "$(echo "$info" | sed -n 's/^key=//p')")
+    mark=${mark:+${mark}s}  # what a signature for this certificate shows
     to=$(echo "$info" | sed -n 's/^to=//p')
     if [ -z "$to" ]; then
         log_warn "SSH certificate: $f is not readable as a certificate"
@@ -773,7 +820,7 @@ show_certificate() {
         echo "${c}┌${r} ${b}SSH certificate${r}  $state"
         echo "${c}│${r}   principals  ${c}${b}$(echo "$info" | sed -n 's/^principals=//p')${r}"
         echo "${c}│${r}   valid       $(echo "$info" | sed -n 's/^from=//p') -> $to"
-        echo "${c}│${r}   key         $(echo "$info" | sed -n 's/^key=//p')"
+        echo "${c}│${r}   key         ${mark:+$(color_stderr setaf 4)${b}$mark${r}  }$(echo "$info" | sed -n 's/^key=//p')"
         echo "${c}│${r}   serial      $(echo "$info" | sed -n 's/^serial=//p')"
         echo "${c}│${r}   key ID      $(echo "$info" | sed -n 's/^id=//p')"
         echo "${c}│${r}   signed by   CA $(echo "$info" | sed -n 's/^ca=//p')"
@@ -1474,10 +1521,10 @@ setup_new_connection() {
     
     log_info "Verifying with: 'SSH_AUTH_SOCK=$MUX_SSH_AUTH_SOCK ssh-add -l'"
     log_success "You can now use this key (even not in this SUBSHELL, thanks to .ssh/config magic)"
-    SSH_AUTH_SOCK=$MUX_SSH_AUTH_SOCK ssh-add -l 2>&1 | while IFS= read -r line; do
-      log_info "$line"
-    done
-    show_certificate
+    local marks=""
+    [ -n "$local_agent_sock" ] && [ -S "$local_agent_sock" ] && marks=$(key_marks "$local_agent_sock")
+    log_agent_keys "$MUX_SSH_AUTH_SOCK" "$marks"
+    show_certificate "$marks"
   else
     log_error "Remote agent socket not available"
     exit 1
@@ -1737,10 +1784,13 @@ use_existing_connection() {
   
   # Show available keys from the mux socket (which has both local and remote keys if multiplexed)
   log_info "Verifying with: 'SSH_AUTH_SOCK=$SSH_AUTH_SOCK ssh-add -l'"
-  SSH_AUTH_SOCK=$SSH_AUTH_SOCK ssh-add -l 2>&1 | while IFS= read -r line; do
-    log_info "$line"
-  done
-  show_certificate
+  local marks="" mark_local="${TEMP_AGENT_SOCK:-$ORG_SSH_AUTH_SOCK}"
+  if [ "$SSH_AUTH_SOCK" = "$MUX_SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$SCA_SSH_AUTH_SOCK" ] &&
+     [ "$mark_local" != "$MUX_SSH_AUTH_SOCK" ] && [ "$mark_local" != "$SCA_SSH_AUTH_SOCK" ]; then
+    marks=$(key_marks "$mark_local")
+  fi
+  log_agent_keys "$SSH_AUTH_SOCK" "$marks"
+  show_certificate "$marks"
 }
 
 # Check if ssh-agent-mux is installed and config exists

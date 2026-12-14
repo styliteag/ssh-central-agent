@@ -22,13 +22,14 @@ from .connection import (
     check_existing_connections, validate_local_agent, key_server_ssh_cmd
 )
 from .certificate import cert_file, ensure_certificate, needs_certificate, show_certificate
+from .keymarks import KeyMarks, key_marks, mark_of
 from .multiplexer import setup_python_multiplexer
 from .socket_utils import verify_socket_working, resolve_socket_path, list_agent_keys
 from .process import kill_if_exists, find_socket_owner_pid, kill_mux_for_socket
 from .config import patch_jump_aliases, read_patched_level
 from .logging_utils import (
     log_info, log_error, log_success, log_warn, log_debug,
-    color_value, color_reset
+    color_host, color_value, color_reset
 )
 from .platform_utils import expand_path
 from .state import RunMode, run_mode
@@ -91,10 +92,12 @@ def _start_subshell(
     os.execv(shell, [shell])
 
 
-def _log_agent_keys(agent_socket: str) -> None:
-    """Log the keys of an agent socket."""
+def _log_agent_keys(agent_socket: str, marks: Optional[KeyMarks] = None) -> None:
+    """Log the keys of an agent socket, each with its sign mark (R1, L2, ...) when known."""
     for line in (list_agent_keys(agent_socket) or "").splitlines():
-        log_info(f"{color_value()}{line}{color_reset()}")
+        mark = mark_of(marks, line)
+        prefix = f"{color_host()}{mark:<4}{color_reset()} " if marks else ""
+        log_info(f"{prefix}{color_value()}{line}{color_reset()}")
 
 
 def _forwarder_ended() -> bool:
@@ -728,8 +731,9 @@ def setup_new_connection(
 
         log_info(f"Verifying with: 'SSH_AUTH_SOCK={expanded_mux_sock} ssh-add -l'")
         log_success("You can now use this key (even not in this SUBSHELL, thanks to .ssh/config magic)")
-        _log_agent_keys(expanded_mux_sock)
-        show_certificate()
+        marks = key_marks(expanded_sca_sock, local_agent_sock, reverse) if local_agent_sock else None
+        _log_agent_keys(expanded_mux_sock, marks)
+        show_certificate(marks)
     else:
         log_error(f"Remote agent socket not available: {expanded_sca_sock}")
         log_debug(f"Socket exists: {Path(expanded_sca_sock).exists()}")
@@ -916,8 +920,10 @@ def use_existing_connection(
 
     # Show available keys
     log_info(f"Verifying with: 'SSH_AUTH_SOCK={final_sock} ssh-add -l'")
-    _log_agent_keys(final_sock)
-    show_certificate()
+    marks = key_marks(expanded_sca_sock, local_agent_sock, reverse) \
+        if local_agent_sock and final_sock == expanded_mux_sock else None
+    _log_agent_keys(final_sock, marks)
+    show_certificate(marks)
 
     # Return None for PIDs since we didn't start them (they're from existing connection)
     return {

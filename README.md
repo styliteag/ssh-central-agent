@@ -255,7 +255,7 @@ started agent running, so later `sca` calls reuse it without asking for the key 
 | `--key=local\|remote\|mux` | Which agent to use: local only, remote only, or both multiplexed (default). Applies to connections, `-e` and the subshell |
 | `-s`, `--shell` | Open a subshell with the agent environment set |
 | `-e`, `--env` | Print environment variables for `eval` |
-| `-w`, `--wait` | Run in the background, monitor the connection, restart it if needed. Prints a dot per check and a mark per signature: `R1`, `R2`, ... for the keys of the remote agent, `L1`, ... for those of the local one; the same key keeps its number (not with `--verbose`) |
+| `-w`, `--wait` | Run in the background, monitor the connection, restart it if needed. Prints a dot per check and a mark per signature: `R1`, `R2`, ... for the keys of the remote agent, `L1`, ... for those of the local one; the number is the key's place in that agent's `ssh-add -l`, `s` marks a signature for a certificate (`L2s`), and the key listing and certificate box show the same marks (not with `--verbose`) |
 | `--retry` | With `--wait`: a failed setup or restart waits and tries again |
 | `--keep` | Leave the agent running after ssh or the subshell exits |
 | `--status` | Show the connection state: `ready`, `remote-only`, `stale` or `down`, level, keys, certificate. Changes nothing; exit status 0 if usable. `--status --json` prints all details for scripts |
