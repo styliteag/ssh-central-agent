@@ -197,7 +197,7 @@ def ensure_certificate(ssh_cmd: list[str], agent_socks: Iterable[str | None],
 
 
 def _cert_info(path: Path) -> dict[str, str | list[str]]:
-    """Fields of ssh-keygen -L: type, key_id, valid_from, valid_to, principals, ca."""
+    """Fields of ssh-keygen -L: type, key, serial, key_id, valid_from, valid_to, principals, ca."""
     try:
         out = subprocess.run(["ssh-keygen", "-L", "-f", str(path)], capture_output=True,
                              text=True, timeout=10, check=False).stdout
@@ -215,6 +215,11 @@ def _cert_info(path: Path) -> dict[str, str | list[str]]:
                 continue
         if text.startswith("Type:"):
             info["type"] = text.split(":", 1)[1].strip().split()[0]
+        elif text.startswith("Public key:"):
+            # "RSA-CERT SHA256:…": the certified key, shown without "-CERT"
+            info["key"] = text.split(":", 1)[1].strip().replace("-CERT ", " ", 1)
+        elif text.startswith("Serial:"):
+            info["serial"] = text.split(":", 1)[1].strip()
         elif text.startswith("Key ID:"):
             info["key_id"] = text.split(":", 1)[1].strip().strip('"')
         elif text.startswith("Signing CA:"):
@@ -256,6 +261,8 @@ def show_certificate() -> None:
     print(f"{_colorize('┌', Colors.CYAN)} {head}  {state}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   principals  {_colorize(principals, Colors.CYAN, bold=True)}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   valid       {info.get('valid_from', '?')} -> {info['valid_to']}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   key         {info.get('key', '?')}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   serial      {info.get('serial', '?')}", file=sys.stderr, flush=True)
     print(f"{_colorize('│', Colors.CYAN)}   key ID      {info.get('key_id', '?')}", file=sys.stderr, flush=True)
-    print(f"{_colorize('│', Colors.CYAN)}   CA          {info.get('ca', '?')}", file=sys.stderr, flush=True)
+    print(f"{_colorize('│', Colors.CYAN)}   signed by   CA {info.get('ca', '?')}", file=sys.stderr, flush=True)
     print(f"{_colorize('└', Colors.CYAN)}   file        {path}", file=sys.stderr, flush=True)

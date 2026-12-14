@@ -745,6 +745,8 @@ show_certificate() {
         return 0
     fi
     info=$(ssh-keygen -L -f "$f" 2>/dev/null | awk '
+        /^[[:space:]]*Public key:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/-CERT /, " "); print "key=" $0 }
+        /^[[:space:]]*Serial:/ { sub(/^[^:]*:[[:space:]]*/, ""); print "serial=" $0 }
         /^[[:space:]]*Key ID:/ { sub(/^[^:]*:[[:space:]]*/, ""); gsub(/"/, ""); print "id=" $0 }
         /^[[:space:]]*Signing CA:/ { sub(/^[^:]*:[[:space:]]*/, ""); sub(/ \(using.*/, ""); print "ca=" $0 }
         /^[[:space:]]*Valid:/ && / to / { v = $0; sub(/^[^:]*:[[:space:]]*(from )?/, "", v); split(v, a, " to "); print "from=" a[1]; print "to=" a[2] }
@@ -771,8 +773,10 @@ show_certificate() {
         echo "${c}┌${r} ${b}SSH certificate${r}  $state"
         echo "${c}│${r}   principals  ${c}${b}$(echo "$info" | sed -n 's/^principals=//p')${r}"
         echo "${c}│${r}   valid       $(echo "$info" | sed -n 's/^from=//p') -> $to"
+        echo "${c}│${r}   key         $(echo "$info" | sed -n 's/^key=//p')"
+        echo "${c}│${r}   serial      $(echo "$info" | sed -n 's/^serial=//p')"
         echo "${c}│${r}   key ID      $(echo "$info" | sed -n 's/^id=//p')"
-        echo "${c}│${r}   CA          $(echo "$info" | sed -n 's/^ca=//p')"
+        echo "${c}│${r}   signed by   CA $(echo "$info" | sed -n 's/^ca=//p')"
         echo "${c}└${r}   file        $f"
     } >&2
 }
