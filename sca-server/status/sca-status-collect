@@ -211,6 +211,11 @@ CERT_LINE_RE = re.compile(r"^(\d+)(?:\.\d+)? \S+ \S+\[\d+\]: issued: ca=(\S+) id
                           r"principals=(\S*) key=([A-Z0-9-]{1,20}) \S+ validity=-(\d+)m:\+(\d+)h$")
 
 
+def printable(s: str, n: int) -> str:
+    """s cut to n characters, non-printable characters replaced by "?"."""
+    return "".join(ch if ch.isprintable() else "?" for ch in s)[:n]
+
+
 def valid_certs(out: str, now: float, margin: int = 1800) -> list:
     """Certificates from the signer's "issued:" lines that are valid now or ended less than margin s ago
     (newest first). The key fingerprint is not kept; test lines (ca=TEST) are left out."""
@@ -226,9 +231,8 @@ def valid_certs(out: str, now: float, margin: int = 1800) -> list:
         until = t + int(hours) * 3600
         if until < now - margin:
             continue
-        clean = lambda s, n: "".join(ch if ch.isprintable() else "?" for ch in s)[:n]
-        certs.append({"t": t, "ca": clean(ca, 40), "identity": clean(ident, 80), "serial": int(serial),
-                      "principals": [clean(p, 64) for p in princ.split(",") if p][:40], "key": ktype,
+        certs.append({"t": t, "ca": printable(ca, 40), "identity": printable(ident, 80), "serial": int(serial),
+                      "principals": [printable(p, 64) for p in princ.split(",") if p][:40], "key": ktype,
                       "valid_from": t - int(back) * 60, "valid_to": until})
     return sorted(certs, key=lambda c: -c["t"])[:100]
 
