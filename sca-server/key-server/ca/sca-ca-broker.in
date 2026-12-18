@@ -47,15 +47,36 @@ SIGNER_TARGET = "@SCA_CA_USER@@@SCA_VTPM_HOST@"
 MAX_REQUEST = 64 * 1024
 RATE_LIMIT = 20          # requests per uid ...
 RATE_WINDOW = 3600       # ... per this many seconds
+MAX_ACTIVE = 8           # connections handled at the same time ...
+MAX_ACTIVE_PER_UID = 2   # ... and per uid; more are refused at once
+READ_TIMEOUT = 10        # seconds a caller has to send its request
 ACCEPTED_RE = re.compile(
     r"^Accepted publickey for (?P<user>\S+) from \S+ port \d+ ssh2: (?P<type>\S+) (?P<fp>SHA256:\S+)")
 
 _rate: dict[int, list[float]] = {}
 _rate_lock = threading.Lock()
+_active: dict[int, int] = {}
+_active_lock = threading.Lock()
 
 
 class Refused(Exception):
     pass
+
+
+@contextlib.contextmanager
+def slot(uid: int):
+    """Hold one of the MAX_ACTIVE places (at most MAX_ACTIVE_PER_UID per uid) or refuse."""
+    with _active_lock:
+        if sum(_active.values()) >= MAX_ACTIVE or _active.get(uid, 0) >= MAX_ACTIVE_PER_UID:
+            raise Refused("busy, try again later")
+        _active[uid] = _active.get(uid, 0) + 1
+    try:
+        yield
+    finally:
+        with _active_lock:
+            _active[uid] -= 1
+            if not _active[uid]:
+                del _active[uid]
 
 
 def log(message: str) -> None:
@@ -78,6 +99,16 @@ def proc_status(pid: int) -> tuple[int, int, str]:
     return ppid, uid, cmdline
 
 
+def process_start(pid: int) -> int:
+    """Start time of a process, whole seconds since the epoch, rounded down."""
+    with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        stat = f.read()
+    ticks = int(stat[stat.rindex(")") + 2:].split()[19])  # field 22, starttime (clock ticks after boot)
+    with open("/proc/stat", encoding="utf-8") as f:
+        btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+    return btime + ticks // os.sysconf("SC_CLK_TCK")
+
+
 def login_key_fingerprint(pid: int, user: str) -> str:
     """Fingerprint of the key the caller's SSH session authenticated with."""
     monitor = None
@@ -91,8 +122,11 @@ def login_key_fingerprint(pid: int, user: str) -> str:
         pid = ppid
     if monitor is None:
         raise Refused("not called from an SSH session")
+    # Only entries of this process: this boot and not before it started. The journal is persistent,
+    # so the same PID may have logged a login of an earlier boot (or earlier in this boot).
     result = subprocess.run(
-        ["journalctl", f"_PID={monitor}", "_UID=0", "_COMM=sshd-session", "--no-pager", "-o", "cat"],
+        ["journalctl", "-b", f"--since=@{process_start(monitor) - 1}", f"_PID={monitor}", "_UID=0",
+         "_COMM=sshd-session", "--no-pager", "-o", "cat"],
         capture_output=True, text=True, timeout=10, check=False)
     fingerprint = None
     for line in result.stdout.splitlines():
@@ -155,7 +189,7 @@ def ask_signer(request: dict) -> str:
 class Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         conn: socket.socket = self.request
-        conn.settimeout(60)
+        conn.settimeout(READ_TIMEOUT)
         pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                                              struct.calcsize("3i")))
         try:
@@ -163,7 +197,8 @@ class Handler(socketserver.BaseRequestHandler):
         except KeyError:
             user = f"uid{uid}"
         try:
-            response = {"certificate": self.issue(conn, pid, uid, user)}
+            with slot(uid):
+                response = {"certificate": self.issue(conn, pid, uid, user)}
         except Refused as e:
             log(f"refused: user={user} pid={pid}: {e}")
             response = {"error": str(e)}
@@ -176,12 +211,16 @@ class Handler(socketserver.BaseRequestHandler):
     def issue(self, conn: socket.socket, pid: int, uid: int, user: str) -> str:
         data = b""
         while len(data) <= MAX_REQUEST and not data.endswith(b"\n"):
-            chunk = conn.recv(4096)
+            try:
+                chunk = conn.recv(4096)
+            except TimeoutError:
+                raise Refused(f"no request within {READ_TIMEOUT} s") from None
             if not chunk:
                 break
             data += chunk
         if len(data) > MAX_REQUEST:
             raise Refused("request too large")
+        conn.settimeout(60)  # the signer may take up to 40 s; then the answer is sent
         try:
             request = json.loads(data)
         except (UnicodeDecodeError, json.JSONDecodeError):
