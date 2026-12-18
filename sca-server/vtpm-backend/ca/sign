@@ -30,8 +30,8 @@ SERIAL_FILE = "/var/lib/sca-ca-state/serial"
 MAX_REQUEST = 16 * 1024
 MAX_HOURS = 12
 MAX_PRINCIPALS = 32
-PRINCIPAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-IDENTITY_RE = re.compile(r"^[A-Za-z0-9@._:+ -]{1,128}$")
+PRINCIPAL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+IDENTITY_RE = re.compile(r"^[A-Za-z0-9@._:+ -]{1,128}\Z")
 # key type -> minimum bits (0 = fixed size)
 KEY_TYPES = {
     "ED25519": 0, "ED25519-SK": 0, "ECDSA": 256, "ECDSA-SK": 0, "RSA": 2048,
