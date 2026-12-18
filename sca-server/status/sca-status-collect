@@ -188,7 +188,7 @@ def broker(cfg: dict) -> dict:
     c = cfg.get("broker", {})
     unit = c.get("unit", "sca-ca-broker")
     _rc, out = run(["journalctl", "-u", unit, "--since", "-24h", "--no-pager", "-o", "json", "--output-fields=MESSAGE"])
-    issued, errors, last = 0, 0, None
+    issued, errors, refused, last = 0, 0, 0, None
     for line in out.splitlines():
         try:
             e = json.loads(line)
@@ -198,10 +198,12 @@ def broker(cfg: dict) -> dict:
         if "issued" in msg:
             issued += 1
             last = int(e["__REALTIME_TIMESTAMP"]) // 1_000_000
-        elif any(w in msg for w in ("error", "denied", "refus", "failed")):
+        elif msg.startswith("refused:"):
+            refused += 1  # a request the broker turned down (policy), not a fault
+        elif any(w in msg for w in ("error", "denied", "failed")):
             errors += 1
     return {"unit": unit, "socket": os.path.exists(c.get("socket", "/run/sca-ca/broker.sock")),
-            "issued_24h": issued, "errors_24h": errors, "last_issued": last,
+            "issued_24h": issued, "errors_24h": errors, "refused_24h": refused, "last_issued": last,
             "ca_backend": c.get("ca_backend", {})}
 
 

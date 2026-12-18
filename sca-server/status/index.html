@@ -179,7 +179,7 @@ function render(d) {
     : B.errors_24h || (W && W.active !== true) ? "warn" : "ok";
   states.push(head("br-s", bst));
   kv($("br"), [["Socket", B.socket ? "listening" : "missing"], ["Issued (24 h)", B.issued_24h], ["Last issued", ago(B.last_issued)],
-    ["Errors (24 h)", B.errors_24h], ["CA backend", caState ? (cab.host + ": " + cab.unit + " " + caState) : "—"],
+    ["Errors (24 h)", B.errors_24h], ["Refused (24 h)", B.refused_24h ?? "—"], ["CA backend", caState ? (cab.host + ": " + cab.unit + " " + caState) : "—"],
     ...(W ? [["CA watch", W.active === true ? "running" : W.active === false ? "not running" : "unknown"],
       ["Watch findings (1 year)", wf.length ? wf.length + " open — last: " + wf[wf.length - 1].text + " (" + ago(wf[wf.length - 1].t) + ")"
         : wa ? "none open (" + wa + " acknowledged)" : "none"]] : [])]);
