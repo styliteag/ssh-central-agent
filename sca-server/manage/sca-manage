@@ -705,6 +705,10 @@ def desired_jump_host(cfg: dict, name: str) -> dict:
             # otherwise lock everyone out after a few failed logins by anyone; limit per client
             # address on the relay instead.
             + f"PerSourcePenaltyExemptList {','.join(sources)}\n")
+    if not h.get("personal_keys", False):
+        # Certificates only: other tools (e.g. a key manager) may still write users' authorized_keys,
+        # so sshd ignores those files for every account but root. Must stay the last block of the file.
+        sshd += "Match User *,!root\n    AuthorizedKeysFile none\n"
     nft = ("#!/usr/sbin/nft -f\n" + MANAGED_HEADER + "flush ruleset\n"
            "table inet filter {\n"
            "  chain input {\n"
